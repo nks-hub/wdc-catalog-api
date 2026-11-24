@@ -25,6 +25,9 @@ concurrency:
   group: postgres-compat-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   migrate-and-smoke:
     runs-on: ubuntu-latest
