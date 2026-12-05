@@ -440,9 +440,7 @@ class TestUrlHealing:
 
         # If healing were silently on, this stub would return dead-everywhere.
         def fake_head(url, **kw):
-            raise AssertionError(
-                "HEAD probe must not run when heal_dead_urls is False"
-            )
+            raise AssertionError("HEAD probe must not run when heal_dead_urls is False")
 
         monkeypatch.setattr("app.service.httpx.head", fake_head)
 
@@ -489,7 +487,11 @@ class TestReleaseOrder:
         releases = [
             GenRelease(
                 version=v,
-                downloads=[GenDownload(f"https://example.test/{v}.zip", "windows", "x64", "zip", "test")],
+                downloads=[
+                    GenDownload(
+                        f"https://example.test/{v}.zip", "windows", "x64", "zip", "test"
+                    )
+                ],
             )
             for v in versions
         ]
@@ -501,12 +503,24 @@ class TestReleaseOrder:
             return [r.version for r in get_app_document(db, app_id).releases]
 
     def test_two_digit_components_outrank_one_digit_ones(self):
-        assert self._served("2.9.1", "2.11.7", "2.10.2") == ["2.11.7", "2.10.2", "2.9.1"]
-        assert self._served("8.8.3", "8.10.3", "8.2.10") == ["8.10.3", "8.8.3", "8.2.10"]
+        assert self._served("2.9.1", "2.11.7", "2.10.2") == [
+            "2.11.7",
+            "2.10.2",
+            "2.9.1",
+        ]
+        assert self._served("8.8.3", "8.10.3", "8.2.10") == [
+            "8.10.3",
+            "8.8.3",
+            "8.2.10",
+        ]
         assert self._served("2026.9.3", "2026.10.5") == ["2026.10.5", "2026.9.3"]
 
     def test_patch_numbers_within_a_minor(self):
         assert self._served("8.4.9", "8.4.19", "8.4.2") == ["8.4.19", "8.4.9", "8.4.2"]
 
     def test_four_part_versions_sit_between_their_neighbours(self):
-        assert self._served("8.6.1", "8.6.1.1", "8.6.2") == ["8.6.2", "8.6.1.1", "8.6.1"]
+        assert self._served("8.6.1", "8.6.1.1", "8.6.2") == [
+            "8.6.2",
+            "8.6.1.1",
+            "8.6.1",
+        ]

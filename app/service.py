@@ -372,7 +372,9 @@ def apply_generated_releases(
             triples_per_rel[key] = bucket
         return bucket
 
-    def _existing_download(rel: Release, triple: tuple[str, str, str]) -> Download | None:
+    def _existing_download(
+        rel: Release, triple: tuple[str, str, str]
+    ) -> Download | None:
         for d in rel.downloads:
             if (d.os, d.arch, d.archive_type) == triple:
                 return d

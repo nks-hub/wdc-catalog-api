@@ -38,3 +38,7 @@ asyncio_mode = "auto"
 markers = [
     "integration: talks to the live network, skipped unless --run-integration is passed",
 ]
+
+[tool.ruff.lint]
+# Ruff 0.17 widened its default rule set; keep the rules CI was green on.
+select = ["E4", "E7", "E9", "F"]

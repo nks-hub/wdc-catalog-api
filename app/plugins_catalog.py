@@ -96,14 +96,23 @@ def _state_file() -> Path:
     return get_settings().resolved_state_dir / STATE_FILENAME
 
 
-def _save_snapshot(repo: str, limit: int, generated_at: str, releases: list[dict[str, Any]]) -> None:
+def _save_snapshot(
+    repo: str, limit: int, generated_at: str, releases: list[dict[str, Any]]
+) -> None:
     """Persist the last good releases response; best effort, never raises."""
     path = _state_file()
     tmp = path.with_suffix(".tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp.write_text(
-            json.dumps({"repo": repo, "limit": limit, "generated_at": generated_at, "releases": releases}),
+            json.dumps(
+                {
+                    "repo": repo,
+                    "limit": limit,
+                    "generated_at": generated_at,
+                    "releases": releases,
+                }
+            ),
             encoding="utf-8",
         )
         os.replace(tmp, path)
@@ -145,7 +154,11 @@ def _github_releases(repo: str, limit: int = RELEASES_LIMIT) -> ReleasesSnapshot
     now = time.monotonic()
     with _cache_lock:
         entry = _cache.get(key)
-    if CACHE_TTL_SECONDS > 0 and entry is not None and (now - entry[0]) < CACHE_TTL_SECONDS:
+    if (
+        CACHE_TTL_SECONDS > 0
+        and entry is not None
+        and (now - entry[0]) < CACHE_TTL_SECONDS
+    ):
         return ReleasesSnapshot(entry[1], entry[2], stale=False)
 
     url = f"https://api.github.com/repos/{repo}/releases?per_page={limit}"
@@ -288,7 +301,9 @@ def _plugin_manifest(repo: str, tag: str, plugin_dir: str) -> dict[str, Any]:
     return manifest
 
 
-def _build_release(version: str, rel: dict[str, Any], asset: dict[str, Any]) -> GenRelease:
+def _build_release(
+    version: str, rel: dict[str, Any], asset: dict[str, Any]
+) -> GenRelease:
     return GenRelease(
         version=version,
         major_minor=".".join(version.split(".")[:2]),
@@ -337,11 +352,15 @@ def generate_plugins(limit: int = RELEASES_LIMIT) -> PluginsCatalog | None:
     for items in found.values():
         items.sort(key=lambda it: tuple(map(int, it[0].split("."))), reverse=True)
 
-    def describe(items: list[tuple[str, dict[str, Any], dict[str, Any]]]) -> tuple[str, str | None]:
+    def describe(
+        items: list[tuple[str, dict[str, Any], dict[str, Any]]],
+    ) -> tuple[str, str | None]:
         _, rel, asset = items[0]
         plugin_dir = asset["name"].removesuffix(".zip")
         manifest = _plugin_manifest(PLUGINS_REPO, rel["tag_name"], plugin_dir)
-        return manifest.get("displayName") or plugin_dir.rsplit(".", 1)[-1], manifest.get("description")
+        return manifest.get("displayName") or plugin_dir.rsplit(".", 1)[
+            -1
+        ], manifest.get("description")
 
     flat = [(plugin_id, *item) for plugin_id, items in found.items() for item in items]
     grouped: dict[str, list[GenRelease]] = {}

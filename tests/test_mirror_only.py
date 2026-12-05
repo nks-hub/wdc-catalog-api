@@ -43,7 +43,11 @@ def upstream(version: str) -> GenDownload:
 
 
 def release(version: str, *downloads: GenDownload) -> GenRelease:
-    return GenRelease(version=version, major_minor=version.rsplit(".", 1)[0], downloads=list(downloads))
+    return GenRelease(
+        version=version,
+        major_minor=version.rsplit(".", 1)[0],
+        downloads=list(downloads),
+    )
 
 
 @pytest.fixture
@@ -67,15 +71,25 @@ def seed(app_id: str, *releases: GenRelease) -> None:
 def offered(app_id: str) -> dict[str, set[tuple[str, str]]]:
     with session_factory() as db:
         doc = get_app_document(db, app_id)
-    return {r.version: {(d.os, d.archive_type) for d in r.downloads} for r in doc.releases}
+    return {
+        r.version: {(d.os, d.archive_type) for d in r.downloads} for r in doc.releases
+    }
 
 
 def test_upstream_urls_are_not_offered_and_empty_releases_disappear(mirror_only_app):
     seed(
         mirror_only_app,
         release("9.7.1", upstream("9.7.1")),
-        release("9.6.0", mirrored("9.6.0", "windows", "zip", 304_538_543), mirrored("9.6.0", "linux", "tar.xz", 994_530_824)),
-        release("9.5.0", upstream("9.5.0"), mirrored("9.5.0", "linux", "tar.xz", 900_000_000)),
+        release(
+            "9.6.0",
+            mirrored("9.6.0", "windows", "zip", 304_538_543),
+            mirrored("9.6.0", "linux", "tar.xz", 994_530_824),
+        ),
+        release(
+            "9.5.0",
+            upstream("9.5.0"),
+            mirrored("9.5.0", "linux", "tar.xz", 900_000_000),
+        ),
     )
     assert offered(mirror_only_app) == {
         "9.6.0": {("windows", "zip"), ("linux", "tar.xz")},
@@ -86,22 +100,34 @@ def test_upstream_urls_are_not_offered_and_empty_releases_disappear(mirror_only_
 def test_html_error_page_saved_as_archive_is_not_offered(mirror_only_app):
     seed(
         mirror_only_app,
-        release("2.4.66", mirrored("2.4.66", "windows", "zip", HTML_ERROR_PAGE_BYTES), mirrored("2.4.66", "linux", "tar.xz", 5_487_792)),
+        release(
+            "2.4.66",
+            mirrored("2.4.66", "windows", "zip", HTML_ERROR_PAGE_BYTES),
+            mirrored("2.4.66", "linux", "tar.xz", 5_487_792),
+        ),
         release("2.4.65", mirrored("2.4.65", "windows", "zip", HTML_ERROR_PAGE_BYTES)),
     )
     assert offered(mirror_only_app) == {"2.4.66": {("linux", "tar.xz")}}
 
 
 def test_asset_is_offered_again_once_the_republished_size_is_recorded(mirror_only_app):
-    seed(mirror_only_app, release("2.4.66", mirrored("2.4.66", "windows", "zip", HTML_ERROR_PAGE_BYTES)))
+    seed(
+        mirror_only_app,
+        release("2.4.66", mirrored("2.4.66", "windows", "zip", HTML_ERROR_PAGE_BYTES)),
+    )
     assert offered(mirror_only_app) == {}
 
     # Next autogen pass sees the fixed asset under the same URL.
-    seed(mirror_only_app, release("2.4.66", mirrored("2.4.66", "windows", "zip", 11_527_838)))
+    seed(
+        mirror_only_app,
+        release("2.4.66", mirrored("2.4.66", "windows", "zip", 11_527_838)),
+    )
     assert offered(mirror_only_app) == {"2.4.66": {("windows", "zip")}}
 
 
-def test_cron_pass_replaces_a_reachable_upstream_url_with_the_mirror(mirror_only_app, monkeypatch):
+def test_cron_pass_replaces_a_reachable_upstream_url_with_the_mirror(
+    mirror_only_app, monkeypatch
+):
     seed(mirror_only_app, release("9.7.1", upstream("9.7.1")))
 
     class Alive:

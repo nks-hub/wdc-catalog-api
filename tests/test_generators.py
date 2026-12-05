@@ -89,7 +89,9 @@ class TestMirroredGenerators:
             _mirror_release(
                 "apache", "2.4.66", {"httpd-2.4.66-windows-x64.zip": 11_527_838}
             ),
-            _mirror_release("php", "8.4.20", {"php-8.4.20-windows-x64.zip": 34_323_692}),
+            _mirror_release(
+                "php", "8.4.20", {"php-8.4.20-windows-x64.zip": 34_323_692}
+            ),
         ]
         monkeypatch.setattr("app.generators._github_json", lambda path: payload)
 
@@ -177,7 +179,9 @@ class _Page:
         pass
 
 
-def _release(tag: str, *, prerelease: bool = False, draft: bool = False, assets=()) -> dict:
+def _release(
+    tag: str, *, prerelease: bool = False, draft: bool = False, assets=()
+) -> dict:
     return {
         "tag_name": tag,
         "prerelease": prerelease,
@@ -193,43 +197,75 @@ def _assets(repo: str, tag: str, *names: str) -> list[dict]:
 
 
 def _mailpit(tag: str) -> dict:
-    names = [f"mailpit-{os_}.{ext}" for os_, ext in [
-        ("darwin-amd64", "tar.gz"), ("darwin-arm64", "tar.gz"), ("linux-386", "tar.gz"),
-        ("linux-amd64", "tar.gz"), ("linux-arm", "tar.gz"), ("linux-arm64", "tar.gz"),
-        ("windows-amd64", "zip"), ("windows-arm64", "zip"),
-    ]]
+    names = [
+        f"mailpit-{os_}.{ext}"
+        for os_, ext in [
+            ("darwin-amd64", "tar.gz"),
+            ("darwin-arm64", "tar.gz"),
+            ("linux-386", "tar.gz"),
+            ("linux-amd64", "tar.gz"),
+            ("linux-arm", "tar.gz"),
+            ("linux-arm64", "tar.gz"),
+            ("windows-amd64", "zip"),
+            ("windows-arm64", "zip"),
+        ]
+    ]
     return _release(tag, assets=_assets("axllent/mailpit", tag, *names))
 
 
 def _caddy(tag: str, **flags) -> dict:
     v = tag.lstrip("v")
     names = [
-        f"caddy_{v}_windows_amd64.zip", f"caddy_{v}_linux_amd64.tar.gz", f"caddy_{v}_linux_arm64.tar.gz",
-        f"caddy_{v}_mac_arm64.tar.gz", f"caddy_{v}_mac_amd64.tar.gz", f"caddy_{v}_checksums.txt",
+        f"caddy_{v}_windows_amd64.zip",
+        f"caddy_{v}_linux_amd64.tar.gz",
+        f"caddy_{v}_linux_arm64.tar.gz",
+        f"caddy_{v}_mac_arm64.tar.gz",
+        f"caddy_{v}_mac_amd64.tar.gz",
+        f"caddy_{v}_checksums.txt",
     ]
     return _release(tag, assets=_assets("caddyserver/caddy", tag, *names), **flags)
 
 
 def _redis(tag: str) -> dict:
-    names = [f"Redis-{tag}-Windows-x64-{flavour}.zip" for flavour in (
-        "cygwin-with-Service", "cygwin", "msys2-with-Service", "msys2",
-    )]
+    names = [
+        f"Redis-{tag}-Windows-x64-{flavour}.zip"
+        for flavour in (
+            "cygwin-with-Service",
+            "cygwin",
+            "msys2-with-Service",
+            "msys2",
+        )
+    ]
     return _release(tag, assets=_assets("redis-windows/redis-windows", tag, *names))
 
 
 def _cloudflared(tag: str) -> dict:
     names = [
-        "cloudflared-darwin-amd64.tgz", "cloudflared-darwin-arm64.tgz", "cloudflared-linux-386",
-        "cloudflared-linux-amd64", "cloudflared-linux-arm64", "cloudflared-windows-386.exe",
-        "cloudflared-windows-amd64.exe", "cloudflared-windows-amd64.msi", f"cloudflared_{tag}_amd64.deb",
+        "cloudflared-darwin-amd64.tgz",
+        "cloudflared-darwin-arm64.tgz",
+        "cloudflared-linux-386",
+        "cloudflared-linux-amd64",
+        "cloudflared-linux-arm64",
+        "cloudflared-windows-386.exe",
+        "cloudflared-windows-amd64.exe",
+        "cloudflared-windows-amd64.msi",
+        f"cloudflared_{tag}_amd64.deb",
     ]
     return _release(tag, assets=_assets("cloudflare/cloudflared", tag, *names))
 
 
 def _mkcert(tag: str) -> dict:
-    names = [f"mkcert-{tag}-{suffix}" for suffix in (
-        "darwin-amd64", "darwin-arm64", "linux-amd64", "linux-arm64", "windows-amd64.exe", "windows-arm64.exe",
-    )]
+    names = [
+        f"mkcert-{tag}-{suffix}"
+        for suffix in (
+            "darwin-amd64",
+            "darwin-arm64",
+            "linux-amd64",
+            "linux-arm64",
+            "windows-amd64.exe",
+            "windows-arm64.exe",
+        )
+    ]
     return _release(tag, assets=_assets("FiloSottile/mkcert", tag, *names))
 
 
@@ -265,7 +301,12 @@ NGINX_DOWNLOAD_PAGE = """
 _NODE_FILES = ["linux-x64", "osx-arm64-tar", "osx-x64-tar", "src", "win-x64-zip"]
 NODE_INDEX = [
     {"version": "v26.12.1", "date": "2026-10-21", "files": _NODE_FILES, "lts": False},
-    {"version": "v24.11.0", "date": "2026-10-08", "files": _NODE_FILES, "lts": "Krypton"},
+    {
+        "version": "v24.11.0",
+        "date": "2026-10-08",
+        "files": _NODE_FILES,
+        "lts": "Krypton",
+    },
     {"version": "v0.1.0", "date": "2011-08-26", "files": ["src"], "lts": False},
     {"version": "v22.15.0", "date": "2026-04-23", "files": _NODE_FILES, "lts": "Jod"},
 ]
@@ -297,7 +338,10 @@ BINARIES_REPO = [
     _mirror_release(
         "mariadb",
         "11.4.4",
-        {"mariadb-11.4.4-linux-x64.tar.gz": 90_000_000, "mariadb-11.4.4-macos-arm64.tar.gz": 85_000_000},
+        {
+            "mariadb-11.4.4-linux-x64.tar.gz": 90_000_000,
+            "mariadb-11.4.4-macos-arm64.tar.gz": 85_000_000,
+        },
     ),
 ]
 
@@ -306,13 +350,26 @@ BINARIES_REPO = [
 def upstream(monkeypatch) -> Upstream:
     """Every upstream the generators use, preloaded with recorded answers."""
     up = Upstream()
-    up.github("axllent/mailpit", [_mailpit("v1.32.0"), _mailpit("v1.31.6"), _mailpit("v1.31.5")])
+    up.github(
+        "axllent/mailpit",
+        [_mailpit("v1.32.0"), _mailpit("v1.31.6"), _mailpit("v1.31.5")],
+    )
     up.github(
         "caddyserver/caddy",
-        [_caddy("v2.11.7"), _caddy("v2.11.0-beta.2", prerelease=True), _caddy("v2.10.2"), _caddy("v2.8.0-rc.1")],
+        [
+            _caddy("v2.11.7"),
+            _caddy("v2.11.0-beta.2", prerelease=True),
+            _caddy("v2.10.2"),
+            _caddy("v2.8.0-rc.1"),
+        ],
     )
-    up.github("redis-windows/redis-windows", [_redis("8.10.3"), _redis("8.10.2"), _redis("8.8.3")])
-    up.github("cloudflare/cloudflared", [_cloudflared("2026.10.5"), _cloudflared("2026.10.4")])
+    up.github(
+        "redis-windows/redis-windows",
+        [_redis("8.10.3"), _redis("8.10.2"), _redis("8.8.3")],
+    )
+    up.github(
+        "cloudflare/cloudflared", [_cloudflared("2026.10.5"), _cloudflared("2026.10.4")]
+    )
     up.github("FiloSottile/mkcert", [_mkcert("v1.4.4"), _mkcert("v1.4.3")])
     up.github("composer/composer", COMPOSER_RELEASES)
     up.github("nks-hub/webdev-console-binaries", BINARIES_REPO)
@@ -329,11 +386,15 @@ def upstream(monkeypatch) -> Upstream:
         }
     )
 
-    monkeypatch.setattr("app.generators.httpx.get", lambda url, **kw: _Page(up.body(url)))
+    monkeypatch.setattr(
+        "app.generators.httpx.get", lambda url, **kw: _Page(up.body(url))
+    )
     monkeypatch.setattr("app.generators._github_json", lambda path: up.body(path))
     monkeypatch.setattr(
         "app.generators.httpx.head",
-        lambda url, **kw: SimpleNamespace(status_code=200 if any(f in url for f in up.head_ok) else 404),
+        lambda url, **kw: SimpleNamespace(
+            status_code=200 if any(f in url for f in up.head_ok) else 404
+        ),
     )
     return up
 
@@ -358,7 +419,10 @@ class TestNodeGenerator:
             ("macos", "arm64", "tar.gz"),
             ("macos", "x64", "tar.gz"),
         }
-        assert downloads[0].url == "https://nodejs.org/dist/v26.12.1/node-v26.12.1-win-x64.zip"
+        assert (
+            downloads[0].url
+            == "https://nodejs.org/dist/v26.12.1/node-v26.12.1-win-x64.zip"
+        )
 
     def test_generate_node_channel_detection(self, upstream):
         from app.generators import generate_node
@@ -403,9 +467,7 @@ class TestPHPGenerator:
         directories so older patches keep showing up with stable URLs."""
         from app import generators
 
-        releases_listing = (
-            '<a href="php-8.5.6-nts-Win32-vs17-x64.zip">php-8.5.6...</a>'
-        )
+        releases_listing = '<a href="php-8.5.6-nts-Win32-vs17-x64.zip">php-8.5.6...</a>'
         archives_listing = (
             '<a href="php-8.5.5-nts-Win32-vs17-x64.zip">php-8.5.5</a> '
             '<a href="php-8.5.4-nts-Win32-vs17-x64.zip">php-8.5.4</a> '
@@ -506,7 +568,9 @@ class TestMariaDBGenerator:
         for rel in result:
             assert isinstance(rel, GenRelease)
             sources = {dl.source for dl in rel.downloads}
-            assert sources & {"mariadb.org", "nks-hub/webdev-console-binaries"}, f"unexpected sources {sources}"
+            assert sources & {"mariadb.org", "nks-hub/webdev-console-binaries"}, (
+                f"unexpected sources {sources}"
+            )
 
     def test_generate_mariadb_windows_download_is_zip(self, upstream):
         """The upstream archive.mariadb.org path always returns a Windows
@@ -517,7 +581,10 @@ class TestMariaDBGenerator:
         from app.generators import generate_mariadb
 
         upstream_downloads = [
-            dl for rel in generate_mariadb(limit=3) for dl in rel.downloads if dl.source == "mariadb.org"
+            dl
+            for rel in generate_mariadb(limit=3)
+            for dl in rel.downloads
+            if dl.source == "mariadb.org"
         ]
         assert len(upstream_downloads) == 2
         for dl in upstream_downloads:
@@ -533,7 +600,10 @@ class TestMariaDBGenerator:
     def test_generate_mariadb_adds_the_macos_arm64_build_when_it_exists(self, upstream):
         from app.generators import generate_mariadb
 
-        by_version = {r.version: {(d.os, d.arch) for d in r.downloads} for r in generate_mariadb(limit=3)}
+        by_version = {
+            r.version: {(d.os, d.arch) for d in r.downloads}
+            for r in generate_mariadb(limit=3)
+        }
         assert ("macos", "arm64") in by_version["13.1.1"]
         assert ("macos", "arm64") not in by_version["11.8.3"]
 
@@ -593,7 +663,10 @@ class TestMailpitGenerator:
     def test_generate_mailpit_picks_the_three_supported_platforms(self, upstream):
         from app.generators import generate_mailpit
 
-        assert {(d.os, d.arch, d.archive_type) for d in generate_mailpit(limit=1)[0].downloads} == {
+        assert {
+            (d.os, d.arch, d.archive_type)
+            for d in generate_mailpit(limit=1)[0].downloads
+        } == {
             ("windows", "x64", "zip"),
             ("linux", "x64", "tar.gz"),
             ("macos", "arm64", "tar.gz"),
@@ -618,7 +691,9 @@ class TestCaddyGenerator:
     def test_generate_caddy_picks_the_three_supported_platforms(self, upstream):
         from app.generators import generate_caddy
 
-        assert {(d.os, d.arch, d.archive_type) for d in generate_caddy(limit=1)[0].downloads} == {
+        assert {
+            (d.os, d.arch, d.archive_type) for d in generate_caddy(limit=1)[0].downloads
+        } == {
             ("windows", "x64", "zip"),
             ("linux", "x64", "tar.gz"),
             ("macos", "arm64", "tar.gz"),
@@ -683,7 +758,10 @@ class TestCloudflaredGenerator:
     def test_generate_cloudflared_covers_every_supported_platform(self, upstream):
         from app.generators import generate_cloudflared
 
-        assert {(d.os, d.arch, d.archive_type) for d in generate_cloudflared(limit=1)[0].downloads} == {
+        assert {
+            (d.os, d.arch, d.archive_type)
+            for d in generate_cloudflared(limit=1)[0].downloads
+        } == {
             ("windows", "x64", "exe"),
             ("windows", "x86", "exe"),
             ("linux", "x64", "bin"),
@@ -712,12 +790,21 @@ class TestMkcertGenerator:
 class TestPrereleaseVersion:
     @pytest.mark.parametrize(
         "version",
-        ["2.11.0-RC1", "2.9.0-beta.3", "2.8.0-rc.1", "3.0.0alpha1", "8.5.0RC1", "2.10.0-BETA2"],
+        [
+            "2.11.0-RC1",
+            "2.9.0-beta.3",
+            "2.8.0-rc.1",
+            "3.0.0alpha1",
+            "8.5.0RC1",
+            "2.10.0-BETA2",
+        ],
     )
     def test_alpha_beta_rc_are_prereleases(self, version):
         assert is_prerelease_version(version)
 
-    @pytest.mark.parametrize("version", ["2.10.0", "2026.9.3", "8.0.2-2", "1.4.4", "13.1.1", "v1.0.0", ""])
+    @pytest.mark.parametrize(
+        "version", ["2.10.0", "2026.9.3", "8.0.2-2", "1.4.4", "13.1.1", "v1.0.0", ""]
+    )
     def test_plain_versions_are_not(self, version):
         assert not is_prerelease_version(version)
 
@@ -731,10 +818,15 @@ class TestGithubReleasesStableOnly:
         tags = [r["tag_name"] for r in _github_releases("composer/composer", limit=2)]
         assert tags == ["2.10.1", "2.10.0"]
 
-    def test_asks_github_for_more_than_limit_so_prereleases_do_not_eat_slots(self, upstream):
+    def test_asks_github_for_more_than_limit_so_prereleases_do_not_eat_slots(
+        self, upstream
+    ):
         _github_releases("composer/composer", limit=10)
         _github_releases("composer/composer", limit=60)
-        assert [u.rsplit("per_page=", 1)[1] for u in upstream.requested] == ["30", "100"]
+        assert [u.rsplit("per_page=", 1)[1] for u in upstream.requested] == [
+            "30",
+            "100",
+        ]
 
     def test_upstream_failure_gives_empty_list(self, upstream):
         upstream.error = RuntimeError("simulated network failure")
@@ -759,7 +851,12 @@ class TestComposerGenerator:
             )
 
     def test_composer_skips_release_candidates_betas_and_alphas(self, upstream):
-        assert [r.version for r in generate_composer(limit=10)] == ["2.10.1", "2.10.0", "2.9.5", "2.9.0"]
+        assert [r.version for r in generate_composer(limit=10)] == [
+            "2.10.1",
+            "2.10.0",
+            "2.9.5",
+            "2.9.0",
+        ]
 
     def test_composer_latest_is_newest_stable_even_with_limit_one(self, upstream):
         assert [r.version for r in generate_composer(limit=1)] == ["2.10.1"]

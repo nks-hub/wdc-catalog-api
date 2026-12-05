@@ -83,17 +83,33 @@ _FAKE_RELEASES = [
     {
         "tag_name": "nks.wdc.apache-v1.0.9",
         "published_at": "2026-04-23T18:06:01Z",
-        "assets": [_asset("NKS.WebDevConsole.Plugin.Apache.zip", "nks.wdc.apache-v1.0.9", _SHA["a"])],
+        "assets": [
+            _asset(
+                "NKS.WebDevConsole.Plugin.Apache.zip",
+                "nks.wdc.apache-v1.0.9",
+                _SHA["a"],
+            )
+        ],
     },
     {
         "tag_name": "nks.wdc.apache-v1.0.17",
         "published_at": "2026-10-28T00:06:35Z",
-        "assets": [_asset("NKS.WebDevConsole.Plugin.Apache.zip", "nks.wdc.apache-v1.0.17", _SHA["b"])],
+        "assets": [
+            _asset(
+                "NKS.WebDevConsole.Plugin.Apache.zip",
+                "nks.wdc.apache-v1.0.17",
+                _SHA["b"],
+            )
+        ],
     },
     {
         "tag_name": "nks.wdc.nginx-v1.0.2",
         "published_at": "2026-04-23T18:06:24Z",
-        "assets": [_asset("NKS.WebDevConsole.Plugin.Nginx.zip", "nks.wdc.nginx-v1.0.2", _SHA["c"])],
+        "assets": [
+            _asset(
+                "NKS.WebDevConsole.Plugin.Nginx.zip", "nks.wdc.nginx-v1.0.2", _SHA["c"]
+            )
+        ],
     },
     {
         # Tag prefix differs from the asset name (NksDeploy -> deploy); the
@@ -101,20 +117,32 @@ _FAKE_RELEASES = [
         "tag_name": "nks.wdc.deploy-v0.1.0",
         "published_at": "2026-05-04T00:02:59Z",
         "assets": [
-            _asset("NKS.WebDevConsole.Plugin.NksDeploy.zip", "nks.wdc.deploy-v0.1.0", _SHA["d"]),
+            _asset(
+                "NKS.WebDevConsole.Plugin.NksDeploy.zip",
+                "nks.wdc.deploy-v0.1.0",
+                _SHA["d"],
+            ),
             _asset("nksdeploy.phar", "nks.wdc.deploy-v0.1.0", _SHA["g"]),
         ],
     },
     {
         "tag_name": "nks.wdc.deploy.localrsync-v0.1.0",
         "published_at": "2026-05-04T00:02:52Z",
-        "assets": [_asset("NKS.WebDevConsole.Plugin.LocalRsync.zip", "nks.wdc.deploy.localrsync-v0.1.0", _SHA["e"])],
+        "assets": [
+            _asset(
+                "NKS.WebDevConsole.Plugin.LocalRsync.zip",
+                "nks.wdc.deploy.localrsync-v0.1.0",
+                _SHA["e"],
+            )
+        ],
     },
     {
         # Legacy tag without the nks.wdc. prefix: id falls back to the asset name.
         "tag_name": "redis-v1.0.3",
         "published_at": "2026-04-23T16:13:49Z",
-        "assets": [_asset("NKS.WebDevConsole.Plugin.Redis.zip", "redis-v1.0.3", _SHA["f"])],
+        "assets": [
+            _asset("NKS.WebDevConsole.Plugin.Redis.zip", "redis-v1.0.3", _SHA["f"])
+        ],
     },
     {
         # Legacy bundle release: every zip becomes its own plugin release.
@@ -124,14 +152,23 @@ _FAKE_RELEASES = [
             _asset("NKS.WebDevConsole.Plugin.Apache.zip", "v0.1.0", _SHA["a"]),
             _asset("NKS.WebDevConsole.Plugin.Nginx.zip", "v0.1.0", _SHA["c"]),
             # Non-matching asset (e.g. source tarball) should be skipped.
-            {"name": "Source code.zip", "browser_download_url": "https://example/src.zip"},
+            {
+                "name": "Source code.zip",
+                "browser_download_url": "https://example/src.zip",
+            },
         ],
     },
     {
         # Not a plain major.minor.patch tag: not offered.
         "tag_name": "nks.wdc.node-v1.0.0-rc.1",
         "published_at": "2026-04-23T16:13:49Z",
-        "assets": [_asset("NKS.WebDevConsole.Plugin.Node.zip", "nks.wdc.node-v1.0.0-rc.1", _SHA["a"])],
+        "assets": [
+            _asset(
+                "NKS.WebDevConsole.Plugin.Node.zip",
+                "nks.wdc.node-v1.0.0-rc.1",
+                _SHA["a"],
+            )
+        ],
     },
 ]
 
@@ -155,7 +192,11 @@ _FAKE_GENERATED_AT = "2026-10-28T10:00:00Z"
 @pytest.fixture(autouse=True)
 def isolated_state(monkeypatch, tmp_path):
     """Keep every test off the shared state dir and the module-level releases cache."""
-    monkeypatch.setattr(plugins_catalog, "_state_file", lambda: tmp_path / plugins_catalog.STATE_FILENAME)
+    monkeypatch.setattr(
+        plugins_catalog,
+        "_state_file",
+        lambda: tmp_path / plugins_catalog.STATE_FILENAME,
+    )
     monkeypatch.setattr(plugins_catalog, "GITHUB_TOKEN", "")
     plugins_catalog._cache.clear()
     yield
@@ -174,7 +215,9 @@ def stub_releases(monkeypatch):
     monkeypatch.setattr(
         plugins_catalog,
         "_github_releases",
-        lambda repo, limit=20: plugins_catalog.ReleasesSnapshot(_FAKE_RELEASES, _FAKE_GENERATED_AT, stale=False),
+        lambda repo, limit=20: plugins_catalog.ReleasesSnapshot(
+            _FAKE_RELEASES, _FAKE_GENERATED_AT, stale=False
+        ),
     )
     monkeypatch.setattr(plugins_catalog, "_plugin_manifest", _fake_manifest)
     return manifest_calls
@@ -210,7 +253,10 @@ class TestGeneratePlugins:
     def test_legacy_tags_fall_back_to_asset_name(self, stub_releases):
         grouped = plugins_catalog.generate_plugins().plugins
         assert [r.version for r in grouped["nks.wdc.redis"].releases] == ["1.0.3"]
-        assert [r.version for r in grouped["nks.wdc.nginx"].releases] == ["1.0.2", "0.1.0"]
+        assert [r.version for r in grouped["nks.wdc.nginx"].releases] == [
+            "1.0.2",
+            "0.1.0",
+        ]
 
     def test_tagged_release_takes_only_the_plugin_zip(self, stub_releases):
         deploy = plugins_catalog.generate_plugins().plugins["nks.wdc.deploy"]
@@ -237,7 +283,10 @@ class TestGeneratePlugins:
 
     def test_plugin_json_read_once_per_plugin_at_newest_tag(self, stub_releases):
         plugins_catalog.generate_plugins()
-        assert ("nks.wdc.apache-v1.0.17", "NKS.WebDevConsole.Plugin.Apache") in stub_releases
+        assert (
+            "nks.wdc.apache-v1.0.17",
+            "NKS.WebDevConsole.Plugin.Apache",
+        ) in stub_releases
         assert sum(1 for _, d in stub_releases if d.endswith(".Apache")) == 1
         assert len(stub_releases) == 5
 
@@ -288,7 +337,10 @@ class TestAssetSha256:
             raise AssertionError("must not download when digest is present")
 
         monkeypatch.setattr(plugins_catalog.httpx, "stream", _no_network)
-        asset = {"digest": "sha256:" + "AB" * 32, "browser_download_url": "https://x/a.zip"}
+        asset = {
+            "digest": "sha256:" + "AB" * 32,
+            "browser_download_url": "https://x/a.zip",
+        }
         assert plugins_catalog._asset_sha256(asset) == "ab" * 32
 
     def test_download_hash_cached_per_asset_id_and_updated_at(self, monkeypatch):
@@ -348,10 +400,20 @@ class TestPluginManifest:
             return _Resp()
 
         monkeypatch.setattr(plugins_catalog.httpx, "get", _fake_get)
-        args = ("nks-hub/plugins", "nks.wdc.apache-v1.0.17", "NKS.WebDevConsole.Plugin.Apache")
+        args = (
+            "nks-hub/plugins",
+            "nks.wdc.apache-v1.0.17",
+            "NKS.WebDevConsole.Plugin.Apache",
+        )
 
-        assert plugins_catalog._plugin_manifest(*args)["displayName"] == "Apache HTTP Server"
-        assert plugins_catalog._plugin_manifest(*args)["displayName"] == "Apache HTTP Server"
+        assert (
+            plugins_catalog._plugin_manifest(*args)["displayName"]
+            == "Apache HTTP Server"
+        )
+        assert (
+            plugins_catalog._plugin_manifest(*args)["displayName"]
+            == "Apache HTTP Server"
+        )
         assert urls == [
             "https://raw.githubusercontent.com/nks-hub/plugins/nks.wdc.apache-v1.0.17"
             "/NKS.WebDevConsole.Plugin.Apache/plugin.json"
@@ -513,7 +575,9 @@ class _Resp:
         if self._status >= 400:
             req = httpx.Request("GET", "https://api.github.com/x")
             raise httpx.HTTPStatusError(
-                f"{self._status}", request=req, response=httpx.Response(self._status, request=req)
+                f"{self._status}",
+                request=req,
+                response=httpx.Response(self._status, request=req),
             )
 
     def json(self):
@@ -624,7 +688,9 @@ class TestStaleFallback:
         queue, _ = github
         queue.append(403)
         plugins_catalog._state_file().write_text(
-            json.dumps({"repo": _REPO, "limit": _LIMIT, "generated_at": "t", "releases": []}),
+            json.dumps(
+                {"repo": _REPO, "limit": _LIMIT, "generated_at": "t", "releases": []}
+            ),
             encoding="utf-8",
         )
         assert plugins_catalog._github_releases(_REPO, _LIMIT) is None
@@ -633,8 +699,22 @@ class TestStaleFallback:
         "content",
         [
             "{not json",
-            json.dumps({"repo": "other/repo", "limit": _LIMIT, "generated_at": "t", "releases": [{"tag_name": "v1.0.0"}]}),
-            json.dumps({"repo": _REPO, "limit": 5, "generated_at": "t", "releases": [{"tag_name": "v1.0.0"}]}),
+            json.dumps(
+                {
+                    "repo": "other/repo",
+                    "limit": _LIMIT,
+                    "generated_at": "t",
+                    "releases": [{"tag_name": "v1.0.0"}],
+                }
+            ),
+            json.dumps(
+                {
+                    "repo": _REPO,
+                    "limit": 5,
+                    "generated_at": "t",
+                    "releases": [{"tag_name": "v1.0.0"}],
+                }
+            ),
             json.dumps([]),
         ],
         ids=["corrupt", "other-repo", "other-limit", "wrong-shape"],
@@ -645,12 +725,18 @@ class TestStaleFallback:
         plugins_catalog._state_file().write_text(content, encoding="utf-8")
         assert plugins_catalog._github_releases(_REPO, _LIMIT) is None
 
-    def test_unwritable_state_dir_does_not_break_fetch(self, github, monkeypatch, tmp_path):
+    def test_unwritable_state_dir_does_not_break_fetch(
+        self, github, monkeypatch, tmp_path
+    ):
         queue, _ = github
         queue.append(_FAKE_RELEASES)
         blocker = tmp_path / "file-not-a-dir"
         blocker.write_text("x")
-        monkeypatch.setattr(plugins_catalog, "_state_file", lambda: blocker / plugins_catalog.STATE_FILENAME)
+        monkeypatch.setattr(
+            plugins_catalog,
+            "_state_file",
+            lambda: blocker / plugins_catalog.STATE_FILENAME,
+        )
 
         snapshot = plugins_catalog._github_releases(_REPO, _LIMIT)
 

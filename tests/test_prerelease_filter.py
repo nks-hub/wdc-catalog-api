@@ -16,8 +16,15 @@ from app.service import apply_generated_releases, create_app, get_app_document
 
 
 def release(version: str, channel: str = "stable") -> GenRelease:
-    dl = GenDownload(f"https://example/app-{version}.zip", "windows", "x64", "zip", "test")
-    return GenRelease(version=version, major_minor=".".join(version.split(".")[:2]), channel=channel, downloads=[dl])
+    dl = GenDownload(
+        f"https://example/app-{version}.zip", "windows", "x64", "zip", "test"
+    )
+    return GenRelease(
+        version=version,
+        major_minor=".".join(version.split(".")[:2]),
+        channel=channel,
+        downloads=[dl],
+    )
 
 
 def offered_versions(app_id: str) -> list[str]:
