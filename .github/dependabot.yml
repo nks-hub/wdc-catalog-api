@@ -12,6 +12,9 @@ updates:
       major:
         patterns: ["*"]
         update-types: [major]
+      # ">=" ranges have no current version, so their update type is unknown
+      other:
+        patterns: ["*"]
     open-pull-requests-limit: 5
     labels:
       - dependencies
