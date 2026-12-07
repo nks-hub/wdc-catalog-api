@@ -12,10 +12,10 @@ updates:
       major:
         patterns: ["*"]
         update-types: [major]
-      # ">=" ranges have no current version, so their update type is unknown
-      other:
-        patterns: ["*"]
-    open-pull-requests-limit: 5
+    # ">=" ranges have no resolved version, so Dependabot cannot group them and
+    # opens one PR per floor bump; they already allow the latest release, so
+    # version updates are off here. Security updates are not affected.
+    open-pull-requests-limit: 0
     labels:
       - dependencies
       - python
