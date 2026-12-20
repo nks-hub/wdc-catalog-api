@@ -6,7 +6,8 @@ authors = [{ name = "NKS" }]
 license = { text = "Apache-2.0" }
 requires-python = ">=3.11"
 dependencies = [
-    "fastapi>=0.115",
+    "fastapi>=0.168.3",
+    "starlette>=1.11.2",
     "uvicorn[standard]>=0.32",
     "pydantic>=2.9",
     # Sentry stays optional — only initialised when SENTRY_DSN env is set.
