@@ -319,3 +319,54 @@ def test_delete_device(client: TestClient, auth_token: str) -> None:
     )
     device_ids = {d["device_id"] for d in r2.json()["items"]}
     assert "test-device-002" not in device_ids
+
+
+def test_heartbeat_changes_only_last_seen(client: TestClient, auth_token: str) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    from app.db import DeviceConfig, _SessionLocal
+
+    auth = {"Authorization": f"Bearer {auth_token}"}
+    payload = {"settings": {"backup.retainCount": "5"}, "sites": [{"domain": "a.loc"}]}
+    client.post(
+        "/api/v1/sync/config",
+        json={"device_id": "heartbeat-dev", "payload": payload},
+        headers=auth,
+    )
+    with _SessionLocal() as db:
+        row = db.get(DeviceConfig, "heartbeat-dev")
+        row.last_seen_at = datetime.now(timezone.utc) - timedelta(hours=1)
+        db.commit()
+    before = client.get("/api/v1/sync/config/heartbeat-dev", headers=auth).json()
+
+    r = client.post("/api/v1/devices/heartbeat-dev/heartbeat", headers=auth)
+    assert r.status_code == 200, r.text
+
+    assert client.get("/api/v1/sync/config/heartbeat-dev", headers=auth).json() == before
+    assert before["payload"] == payload
+    devices = client.get("/api/v1/devices", headers=auth).json()["items"]
+    device = next(d for d in devices if d["device_id"] == "heartbeat-dev")
+    assert device["online"] is True
+    assert device["site_count"] == 1
+
+
+def test_heartbeat_unknown_or_foreign_device_is_404(
+    client: TestClient, auth_token: str
+) -> None:
+    auth = {"Authorization": f"Bearer {auth_token}"}
+    client.post(
+        "/api/v1/sync/config",
+        json={"device_id": "heartbeat-own", "payload": {}},
+        headers=auth,
+    )
+    other = client.post(
+        "/api/v1/auth/register",
+        json={"email": "heartbeat-other@nks-wdc.dev", "password": "pass4567long"},
+    ).json()["token"]
+    for device_id, token in (("heartbeat-none", auth_token), ("heartbeat-own", other)):
+        r = client.post(
+            f"/api/v1/devices/{device_id}/heartbeat",
+            headers={"Authorization": f"Bearer {token}"},
+        )
+        assert r.status_code == 404
+    assert client.post("/api/v1/devices/heartbeat-own/heartbeat").status_code == 401

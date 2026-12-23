@@ -22,11 +22,12 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 import jwt
 from jwt import InvalidTokenError as JWTError
 from pydantic import BaseModel, EmailStr, Field
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from .auth import hash_password, verify_dummy_password, verify_password
 from .db import Account, DeviceConfig, RevokedToken, get_session
+from .device_ids import normalize_device_id
 from .ratelimit import client_ip, limiter
 
 log = logging.getLogger(__name__)
@@ -617,6 +618,30 @@ def delete_device(
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Device not found")
     db.delete(device)
     return SimpleOk(ok=True, removed=device_id)
+
+
+@router.post("/devices/{device_id}/heartbeat", response_model=SimpleOk)
+def device_heartbeat(
+    device_id: str,
+    account: Account = Depends(get_current_account),
+    db: Session = Depends(get_session),
+) -> SimpleOk:
+    """Mark a device as online. Changes ``last_seen_at`` only: the stored
+    config, ``updated_at`` and the snapshot history stay as they are."""
+    touched = db.execute(
+        update(DeviceConfig)
+        .where(
+            DeviceConfig.device_id == normalize_device_id(device_id),
+            DeviceConfig.user_id == account.id,
+        )
+        .values(
+            last_seen_at=datetime.now(timezone.utc),
+            updated_at=DeviceConfig.updated_at,
+        )
+    )
+    if touched.rowcount == 0:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Device not found")
+    return SimpleOk(ok=True, device_id=device_id)
 
 
 class DeviceConfigDetail(BaseModel):
