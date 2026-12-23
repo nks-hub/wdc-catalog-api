@@ -4,8 +4,8 @@
 [![Latest Release](https://img.shields.io/github/v/release/nks-hub/wdc-catalog-api?label=release)](https://github.com/nks-hub/wdc-catalog-api/releases)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 [![Python](https://img.shields.io/badge/python-%3E%3D3.11-3776AB.svg)](https://python.org/)
-[![FastAPI](https://img.shields.io/badge/FastAPI-0.115-009688)](https://fastapi.tiangolo.com/)
-[![Docker](https://img.shields.io/badge/docker-ghcr.io-2496ED)](https://github.com/nks-hub/wdc-catalog-api/pkgs/container/wdc-catalog-api)
+[![FastAPI](https://img.shields.io/badge/FastAPI-0.168%2B-009688)](https://fastapi.tiangolo.com/)
+[![Docker](https://img.shields.io/badge/docker-compose-2496ED)](docker-compose.yml)
 
 > Binary catalog and per-device config sync service for [NKS WebDev Console](https://github.com/nks-hub/webdev-console). The C# daemon pulls release metadata (Apache, PHP, MySQL, Redis, Caddy, cloudflared, …) from this service and backs up local site and service configuration, so a fresh install restores from the last snapshot.
 
@@ -20,7 +20,7 @@
 - 📊 **Observability** - `/healthz` (liveness), `/readyz` (DB + S3 deps), `/metrics` (Prometheus; optionally bearer-authed); structured JSON logs via `python-json-logger` with `X-Request-ID` round-trip
 - 📜 **OpenAPI 3.1** - generated spec at `/openapi.json`; drift checker (`scripts/check-catalog-drift.mjs`) validates `CatalogClient.cs` against the published contract
 - 🗄️ **SQLite by default** - Postgres via `DATABASE_URL`
-- 🐳 **Docker image** - published to GHCR on every tag (`ghcr.io/nks-hub/wdc-catalog-api:latest`)
+- 🐳 **Docker Compose** - builds the image from this repository and keeps state in a named volume
 
 ## Requirements
 
@@ -54,8 +54,6 @@ docker compose up -d
 ```
 
 Service listens on `http://localhost:8765`. Catalog data mounts from `./app/data/apps` so you can edit JSONs and `POST /api/v1/catalog/reload` without rebuilding.
-
-Pre-built images are published to GHCR on every tag: `ghcr.io/nks-hub/wdc-catalog-api:latest`.
 
 ## Configuration
 
