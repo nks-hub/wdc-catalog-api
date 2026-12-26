@@ -40,6 +40,7 @@ import httpx
 from fastapi import APIRouter, HTTPException, Request, Response, status
 
 from .generators import DEFAULT_UA, GenDownload, GenRelease
+from .generators import asset_sha256 as published_sha256
 from .settings import get_settings
 
 log = logging.getLogger(__name__)
@@ -66,6 +67,9 @@ _cache_lock = Lock()
 # Successful fetches only: (monotonic time, releases, ISO-8601 UTC wall time).
 # Entries are kept after the TTL expires so they can be served stale.
 _cache: dict[tuple[str, int], tuple[float, list[dict[str, Any]], str]] = {}
+# Monotonic time of the last failed fetch. GitHub is not asked again before the
+# TTL runs out, or every client request would repeat the failing call.
+_failed_at: dict[tuple[str, int], float] = {}
 # Release assets and tagged plugin.json files never change once published, so
 # successful lookups live for the whole process; failures are never stored.
 _sha256_cache: dict[tuple[Any, str], str] = {}
@@ -154,12 +158,22 @@ def _github_releases(repo: str, limit: int = RELEASES_LIMIT) -> ReleasesSnapshot
     now = time.monotonic()
     with _cache_lock:
         entry = _cache.get(key)
+        failed_at = _failed_at.get(key)
     if (
         CACHE_TTL_SECONDS > 0
         and entry is not None
         and (now - entry[0]) < CACHE_TTL_SECONDS
     ):
         return ReleasesSnapshot(entry[1], entry[2], stale=False)
+
+    def last_good() -> ReleasesSnapshot | None:
+        if entry is not None and entry[1]:
+            return ReleasesSnapshot(entry[1], entry[2], stale=True)
+        saved = _load_snapshot(repo, limit)
+        return ReleasesSnapshot(saved[1], saved[0], stale=True) if saved else None
+
+    if failed_at is not None and (now - failed_at) < CACHE_TTL_SECONDS:
+        return last_good()
 
     url = f"https://api.github.com/repos/{repo}/releases?per_page={limit}"
     headers = {
@@ -177,14 +191,14 @@ def _github_releases(repo: str, limit: int = RELEASES_LIMIT) -> ReleasesSnapshot
             raise ValueError("releases response is not a list")
     except Exception as exc:  # noqa: BLE001
         log.warning("GitHub plugins-repo fetch failed for %s: %s", repo, exc)
-        if entry is not None and entry[1]:
-            return ReleasesSnapshot(entry[1], entry[2], stale=True)
-        saved = _load_snapshot(repo, limit)
-        return ReleasesSnapshot(saved[1], saved[0], stale=True) if saved else None
+        with _cache_lock:
+            _failed_at[key] = now
+        return last_good()
 
     generated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     with _cache_lock:
         _cache[key] = (now, data, generated_at)
+        _failed_at.pop(key, None)
     if data:
         _save_snapshot(repo, limit, generated_at, data)
     return ReleasesSnapshot(data, generated_at, stale=False)
@@ -239,9 +253,9 @@ def _asset_sha256(asset: dict[str, Any]) -> str | None:
     downloads the asset and hashes it, remembering the result per asset id
     and ``updated_at`` so a refresh does not download it again.
     """
-    digest = asset.get("digest") or ""
-    if digest.startswith("sha256:"):
-        return digest.removeprefix("sha256:").lower()
+    published = published_sha256(asset)
+    if published:
+        return published
 
     url = asset.get("browser_download_url") or ""
     key = (asset.get("id") or url, asset.get("updated_at") or "")

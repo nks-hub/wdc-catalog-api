@@ -12,22 +12,23 @@ php           → https://windows.php.net/downloads/releases/   (HTML listing)
 apache        → nks-hub/webdev-console-binaries releases      (mirrored builds)
 mysql         → nks-hub/webdev-console-binaries releases      (mirrored builds)
 postgresql    → nks-hub/webdev-console-binaries releases      (WDC builds)
-mariadb       → https://archive.mariadb.org                   (static versions)
+mariadb       → downloads.mariadb.org REST API + archive.mariadb.org
 redis         → github.com/redis-windows/redis-windows        (GitHub releases API)
 mailpit       → github.com/axllent/mailpit                    (GitHub releases API)
 caddy         → github.com/caddyserver/caddy                  (GitHub releases API)
 nginx         → https://nginx.org/en/download.html            (HTML listing)
 cloudflared   → github.com/cloudflare/cloudflared             (GitHub releases API)
 
-Every generator is best-effort: upstream changes will break scraping.
-Failures log a warning and return an empty list so the UI surfaces
-"0 releases found" instead of a 500.
+Generators raise when their upstream does not answer. ``scrape`` turns that
+into an error message, so a broken upstream shows up in the admin UI and in
+the scheduler history instead of looking like "nothing new".
 """
 
 from __future__ import annotations
 
 import logging
 import re
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Iterable
 
@@ -57,15 +58,22 @@ class GenDownload:
 class GenRelease:
     version: str
     major_minor: str = ""
-    channel: str = "stable"
+    channel: str | None = None  # None: the source does not say, stored as stable
     released_at: str | None = None
     downloads: list[GenDownload] = field(default_factory=list)
 
 
-# ── GitHub helper ───────────────────────────────────────────────────────
+# Channel of versions the vendor calls preview, alpha, beta or RC. The public
+# catalog never lists it.
+PRERELEASE = "prerelease"
+OWN_BUILDS_REPO = "nks-hub/webdev-console-binaries"
 
+Triple = tuple[str, str, str]  # os, arch, archive_type
 
-_PRERELEASE_RE = re.compile(r"(?i)(?<=\d)[-_.]?(?:alpha|beta|rc)[-_.]?\d*$")
+_PRERELEASE_RE = re.compile(
+    r"(?i)(?<=\d)[-_.]?(?:alpha|beta|rc|nightly)(?:[-_.]?\d+)*$"
+)
+_CHECKSUM_RE = re.compile(r"(?m)^([0-9a-fA-F]{64})[ \t]+\*?(?:\./)?(\S+)\s*$")
 
 
 def is_prerelease_version(version: str) -> bool:
@@ -73,27 +81,59 @@ def is_prerelease_version(version: str) -> bool:
     return bool(_PRERELEASE_RE.search(version))
 
 
+def _get(url: str) -> httpx.Response:
+    """GET that follows redirects: php.net and MariaDB both answer with a 302."""
+    r = httpx.get(
+        url,
+        timeout=HTTP_TIMEOUT,
+        headers={"User-Agent": DEFAULT_UA},
+        follow_redirects=True,
+    )
+    r.raise_for_status()
+    return r
+
+
+def _checksums(url: str) -> dict[str, str]:
+    """Map file name to sha256 from a published checksum file.
+
+    A missing file gives ``{}``: the release is still offered, only without
+    a hash for the client to verify.
+    """
+    try:
+        text = _get(url).text
+    except httpx.HTTPError as exc:
+        log.warning("checksum file %s not available: %s", url, exc)
+        return {}
+    return {name: digest.lower() for digest, name in _CHECKSUM_RE.findall(text)}
+
+
+# ── GitHub ──────────────────────────────────────────────────────────────
+
+
+def _github_json(path: str) -> list[dict]:
+    """GET against api.github.com. Raises on a non-2xx answer."""
+    r = httpx.get(
+        f"https://api.github.com{path}",
+        headers={
+            "Accept": "application/vnd.github+json",
+            "User-Agent": DEFAULT_UA,
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+        timeout=HTTP_TIMEOUT,
+        follow_redirects=True,
+    )
+    r.raise_for_status()
+    return r.json()
+
+
 def _github_releases(repo: str, limit: int = 10) -> list[dict]:
     """Fetch the last `limit` stable releases from a public GitHub repo.
 
     Releases flagged as draft or pre-release on GitHub, and tags that name an
-    alpha, beta or RC, are dropped: every generator publishes on the stable
-    channel. GitHub's page is requested larger than `limit` so dropped
-    pre-releases do not shrink the result below it.
+    alpha, beta or RC, are dropped. GitHub's page is requested larger than
+    `limit` so dropped pre-releases do not shrink the result below it.
     """
-    url = f"https://api.github.com/repos/{repo}/releases?per_page={min(limit * 3, 100)}"
-    headers = {
-        "Accept": "application/vnd.github+json",
-        "User-Agent": DEFAULT_UA,
-        "X-GitHub-Api-Version": "2022-11-28",
-    }
-    try:
-        r = httpx.get(url, headers=headers, timeout=HTTP_TIMEOUT)
-        r.raise_for_status()
-        releases = r.json()
-    except Exception as exc:  # noqa: BLE001
-        log.warning("GitHub fetch failed for %s: %s", repo, exc)
-        return []
+    releases = _github_json(f"/repos/{repo}/releases?per_page={min(limit * 3, 100)}")
     stable = [
         rel
         for rel in releases
@@ -106,52 +146,52 @@ def _github_releases(repo: str, limit: int = 10) -> list[dict]:
     return stable[:limit]
 
 
-def _github_json(path: str) -> list[dict]:
-    """Raw GET against api.github.com returning parsed JSON.
-
-    Thin wrapper for endpoints ``_github_releases`` doesn't cover (custom
-    query strings, pagination). Raises on non-2xx so callers can
-    distinguish "empty list" from "GitHub errored"; use ``try/except`` on
-    the call site if a best-effort fallback is acceptable.
-    """
-    url = f"https://api.github.com{path}"
-    headers = {
-        "Accept": "application/vnd.github+json",
-        "User-Agent": DEFAULT_UA,
-        "X-GitHub-Api-Version": "2022-11-28",
-    }
-    r = httpx.get(url, headers=headers, timeout=HTTP_TIMEOUT)
-    r.raise_for_status()
-    return r.json()
+def asset_sha256(asset: dict) -> str | None:
+    """sha256 GitHub computed for a release asset, None for old uploads."""
+    digest = asset.get("digest") or ""
+    if not digest.startswith("sha256:"):
+        return None
+    return digest.removeprefix("sha256:").lower()
 
 
-def _probe_wdc_binaries_asset(
-    app: str, version: str, platform: str, ext: str
-) -> str | None:
-    """Return a download URL for a platform-specific asset we built in
-    nks-hub/webdev-console-binaries, or None if the release/asset is missing.
-
-    MariaDB + MySQL upstream don't publish macOS/arm64 tarballs. Our
-    binaries repo has dedicated workflows that build from source on a
-    macos-14 runner and attach the tarball to the matching release tag
-    (e.g. `binaries-mariadb-11.4.10/mariadb-11.4.10-macos-arm64.tar.gz`).
-    Use a HEAD probe so absent assets silently drop out of the catalog —
-    matches how the MariaDB winx64 probes behave.
-    """
-    asset = f"{app}-{version}-{platform}.{ext}"
-    url = (
-        "https://github.com/nks-hub/webdev-console-binaries/"
-        f"releases/download/binaries-{app}-{version}/{asset}"
+def _asset_download(asset: dict, triple: Triple, source: str) -> GenDownload:
+    os_, arch, archive_type = triple
+    return GenDownload(
+        url=asset["browser_download_url"],
+        os=os_,
+        arch=arch,
+        archive_type=archive_type,
+        source=source,
+        size_bytes=asset.get("size"),
+        sha256=asset_sha256(asset),
     )
-    try:
-        head = httpx.head(
-            url, timeout=httpx.Timeout(5.0, connect=5.0), follow_redirects=True
-        )
-        if head.status_code < 400:
-            return url
-    except Exception:  # noqa: BLE001
-        pass
-    return None
+
+
+def _from_github(
+    repo: str, limit: int, platforms: dict[str, Triple], source: str = "github"
+) -> list[GenRelease]:
+    """Releases of ``repo``, taking the first asset that matches each pattern."""
+    releases: list[GenRelease] = []
+    for rel in _github_releases(repo, limit=limit):
+        version = (rel.get("tag_name") or "").removeprefix("v")
+        downloads = []
+        for pattern, triple in platforms.items():
+            for asset in rel.get("assets") or []:
+                if asset.get("browser_download_url") and re.search(
+                    pattern, asset.get("name") or ""
+                ):
+                    downloads.append(_asset_download(asset, triple, source))
+                    break
+        if version and downloads:
+            releases.append(
+                GenRelease(
+                    version=version,
+                    major_minor=_major_minor(version),
+                    released_at=(rel.get("published_at") or "")[:10] or None,
+                    downloads=downloads,
+                )
+            )
+    return releases
 
 
 # Platform triple parser for `<app>-<version>-<os>-<arch>.<ext>` asset names
@@ -171,67 +211,51 @@ def _extract_triple_from_asset_name(name: str) -> tuple[str, str, str] | None:
     return m.group("os"), m.group("arch"), m.group("ext")
 
 
-def _generate_from_binaries_repo(app: str, limit: int = 100) -> list[GenRelease]:
-    """Enumerate every ``binaries-<app>-<version>`` release in
-    nks-hub/webdev-console-binaries and convert each matching asset into
-    a GenDownload.
-
-    Used as an additive fallback source for apps whose upstream scraper
-    misses versions we've built ourselves (e.g. MySQL 9.6.0 landed in
-    the binaries repo before Oracle's 9.7 bumped the scraped page, so
-    the catalog never saw it). The caller is expected to merge the
-    returned releases into whatever the primary scraper already
-    produced; ``apply_generated_releases`` handles the merge.
-    """
-    releases: list[GenRelease] = []
-    # /releases returns 30 per page; pagination is optional because each
-    # app has fewer than 30 release tags today. Walk pages until exhausted
-    # anyway so this keeps working when MariaDB/MySQL get more builds.
+def own_build_releases() -> list[dict]:
+    """Every release of our binaries repo, all pages."""
+    releases: list[dict] = []
     page = 1
-    tag_prefix = f"binaries-{app}-"
-    while len(releases) < limit:
-        try:
-            data = _github_json(
-                f"/repos/nks-hub/webdev-console-binaries/releases?per_page=100&page={page}"
-            )
-        except Exception as exc:  # noqa: BLE001
-            log.warning("binaries repo scrape failed for %s: %s", app, exc)
-            break
-        if not isinstance(data, list) or not data:
-            break
-        for rel in data:
-            tag: str = rel.get("tag_name", "")
-            if not tag.startswith(tag_prefix):
-                continue
-            version = tag[len(tag_prefix) :]
-            downloads: list[GenDownload] = []
-            for asset in rel.get("assets", []):
-                triple = _extract_triple_from_asset_name(asset.get("name", ""))
-                if triple is None:
-                    continue
-                os_tag, arch_tag, ext = triple
-                downloads.append(
-                    GenDownload(
-                        url=asset.get("browser_download_url", ""),
-                        os=os_tag,
-                        arch=arch_tag,
-                        archive_type=ext,
-                        source="nks-hub/webdev-console-binaries",
-                        size_bytes=asset.get("size"),
-                    )
-                )
-            if downloads:
-                releases.append(
-                    GenRelease(
-                        version=version,
-                        major_minor=_major_minor(version),
-                        downloads=downloads,
-                    )
-                )
+    while True:
+        data = _github_json(
+            f"/repos/{OWN_BUILDS_REPO}/releases?per_page=100&page={page}"
+        )
+        releases.extend(data)
         if len(data) < 100:
-            break
+            return releases
         page += 1
-    return releases
+
+
+def _generate_from_binaries_repo(
+    app: str, limit: int = 100, own_builds: list[dict] | None = None
+) -> list[GenRelease]:
+    """Our own builds of ``app``, tagged ``binaries-<app>-<version>``.
+
+    Added on top of the vendor's releases, which miss platforms and versions
+    only we build. Pass ``own_builds`` to reuse one listing for several apps.
+    """
+    if own_builds is None:
+        own_builds = own_build_releases()
+    tag_prefix = f"binaries-{app}-"
+    releases: list[GenRelease] = []
+    for rel in own_builds:
+        tag = rel.get("tag_name") or ""
+        if not tag.startswith(tag_prefix):
+            continue
+        version = tag.removeprefix(tag_prefix)
+        downloads = [
+            _asset_download(asset, triple, OWN_BUILDS_REPO)
+            for asset in rel.get("assets") or []
+            if (triple := _extract_triple_from_asset_name(asset.get("name") or ""))
+        ]
+        if downloads:
+            releases.append(
+                GenRelease(
+                    version=version,
+                    major_minor=_major_minor(version),
+                    downloads=downloads,
+                )
+            )
+    return releases[:limit]
 
 
 def _major_minor(version: str) -> str:
@@ -239,141 +263,72 @@ def _major_minor(version: str) -> str:
     return ".".join(parts[:2]) if len(parts) >= 2 else version
 
 
-# ── cloudflared ─────────────────────────────────────────────────────────
+def _version_tuple(version: str) -> tuple[int, ...]:
+    return tuple(int(n) for n in version.split("."))
 
 
 def generate_cloudflared(limit: int = 5) -> list[GenRelease]:
-    releases: list[GenRelease] = []
-    for rel in _github_releases("cloudflare/cloudflared", limit=limit):
-        tag = rel.get("tag_name", "").lstrip("v")
-        if not tag:
-            continue
-        downloads: list[GenDownload] = []
-        for asset in rel.get("assets", []):
-            name: str = asset.get("name", "")
-            url: str = asset.get("browser_download_url", "")
-            if not url:
-                continue
-            if name.endswith("-windows-amd64.exe"):
-                downloads.append(GenDownload(url, "windows", "x64", "exe", "github"))
-            elif name.endswith("-windows-386.exe"):
-                downloads.append(GenDownload(url, "windows", "x86", "exe", "github"))
-            elif name == "cloudflared-linux-amd64":
-                downloads.append(GenDownload(url, "linux", "x64", "bin", "github"))
-            elif name == "cloudflared-linux-arm64":
-                downloads.append(GenDownload(url, "linux", "arm64", "bin", "github"))
-            elif name.endswith("-darwin-amd64.tgz"):
-                downloads.append(GenDownload(url, "macos", "x64", "tgz", "github"))
-            elif name.endswith("-darwin-arm64.tgz"):
-                downloads.append(GenDownload(url, "macos", "arm64", "tgz", "github"))
-        if downloads:
-            releases.append(
-                GenRelease(
-                    version=tag,
-                    major_minor=_major_minor(tag),
-                    released_at=(rel.get("published_at") or "")[:10] or None,
-                    downloads=downloads,
-                )
-            )
-    return releases
-
-
-# ── mailpit ────────────────────────────────────────────────────────────
+    return _from_github(
+        "cloudflare/cloudflared",
+        limit,
+        {
+            r"-windows-amd64\.exe$": ("windows", "x64", "exe"),
+            r"-windows-386\.exe$": ("windows", "x86", "exe"),
+            r"-linux-amd64$": ("linux", "x64", "bin"),
+            r"-linux-arm64$": ("linux", "arm64", "bin"),
+            r"-darwin-amd64\.tgz$": ("macos", "x64", "tgz"),
+            r"-darwin-arm64\.tgz$": ("macos", "arm64", "tgz"),
+        },
+    )
 
 
 def generate_mailpit(limit: int = 5) -> list[GenRelease]:
-    releases: list[GenRelease] = []
-    for rel in _github_releases("axllent/mailpit", limit=limit):
-        tag = rel.get("tag_name", "").lstrip("v")
-        if not tag:
-            continue
-        downloads: list[GenDownload] = []
-        for asset in rel.get("assets", []):
-            name: str = asset.get("name", "")
-            url: str = asset.get("browser_download_url", "")
-            if not url:
-                continue
-            if name == "mailpit-windows-amd64.zip":
-                downloads.append(GenDownload(url, "windows", "x64", "zip", "github"))
-            elif name == "mailpit-linux-amd64.tar.gz":
-                downloads.append(GenDownload(url, "linux", "x64", "tar.gz", "github"))
-            elif name == "mailpit-darwin-arm64.tar.gz":
-                downloads.append(GenDownload(url, "macos", "arm64", "tar.gz", "github"))
-        if downloads:
-            releases.append(
-                GenRelease(
-                    version=tag,
-                    major_minor=_major_minor(tag),
-                    released_at=(rel.get("published_at") or "")[:10] or None,
-                    downloads=downloads,
-                )
-            )
-    return releases
-
-
-# ── caddy ──────────────────────────────────────────────────────────────
+    return _from_github(
+        "axllent/mailpit",
+        limit,
+        {
+            r"-windows-amd64\.zip$": ("windows", "x64", "zip"),
+            r"-linux-amd64\.tar\.gz$": ("linux", "x64", "tar.gz"),
+            r"-darwin-arm64\.tar\.gz$": ("macos", "arm64", "tar.gz"),
+        },
+    )
 
 
 def generate_caddy(limit: int = 5) -> list[GenRelease]:
-    releases: list[GenRelease] = []
-    for rel in _github_releases("caddyserver/caddy", limit=limit):
-        tag = rel.get("tag_name", "").lstrip("v")
-        if not tag:
-            continue
-        downloads: list[GenDownload] = []
-        for asset in rel.get("assets", []):
-            name: str = asset.get("name", "")
-            url: str = asset.get("browser_download_url", "")
-            if not url:
-                continue
-            if name.endswith("_windows_amd64.zip"):
-                downloads.append(GenDownload(url, "windows", "x64", "zip", "github"))
-            elif name.endswith("_linux_amd64.tar.gz"):
-                downloads.append(GenDownload(url, "linux", "x64", "tar.gz", "github"))
-            elif name.endswith("_mac_arm64.tar.gz"):
-                downloads.append(GenDownload(url, "macos", "arm64", "tar.gz", "github"))
-        if downloads:
-            releases.append(
-                GenRelease(
-                    version=tag,
-                    major_minor=_major_minor(tag),
-                    released_at=(rel.get("published_at") or "")[:10] or None,
-                    downloads=downloads,
-                )
-            )
-    return releases
-
-
-# ── redis (redis-windows fork) ─────────────────────────────────────────
+    return _from_github(
+        "caddyserver/caddy",
+        limit,
+        {
+            r"_windows_amd64\.zip$": ("windows", "x64", "zip"),
+            r"_linux_amd64\.tar\.gz$": ("linux", "x64", "tar.gz"),
+            r"_mac_arm64\.tar\.gz$": ("macos", "arm64", "tar.gz"),
+        },
+    )
 
 
 def generate_redis(limit: int = 5) -> list[GenRelease]:
-    releases: list[GenRelease] = []
-    for rel in _github_releases("redis-windows/redis-windows", limit=limit):
-        tag = rel.get("tag_name", "").lstrip("v")
-        if not tag:
-            continue
-        downloads: list[GenDownload] = []
-        for asset in rel.get("assets", []):
-            name: str = asset.get("name", "")
-            url: str = asset.get("browser_download_url", "")
-            if not name or not url:
-                continue
-            if "Windows" in name and name.endswith(".zip"):
-                downloads.append(
-                    GenDownload(url, "windows", "x64", "zip", "github/redis-windows")
-                )
-                break
-        if downloads:
-            releases.append(
-                GenRelease(
-                    version=tag,
-                    major_minor=_major_minor(tag),
-                    released_at=(rel.get("published_at") or "")[:10] or None,
-                    downloads=downloads,
-                )
-            )
-    return releases
+    return _from_github(
+        "redis-windows/redis-windows",
+        limit,
+        {r"Windows.*\.zip$": ("windows", "x64", "zip")},
+        source="github/redis-windows",
+    )
+
+
+def generate_mkcert(limit: int = 5) -> list[GenRelease]:
+    """mkcert ships bare binaries, hence the ``bin`` archive type."""
+    return _from_github(
+        "FiloSottile/mkcert",
+        limit,
+        {
+            r"-linux-amd64$": ("linux", "x64", "bin"),
+            r"-linux-arm64$": ("linux", "arm64", "bin"),
+            r"-darwin-amd64$": ("macos", "x64", "bin"),
+            r"-darwin-arm64$": ("macos", "arm64", "bin"),
+            r"-windows-amd64\.exe$": ("windows", "x64", "exe"),
+            r"-windows-arm64\.exe$": ("windows", "arm64", "exe"),
+        },
+    )
 
 
 # ── PHP (windows.php.net) ───────────────────────────────────────────────
@@ -386,59 +341,48 @@ def generate_redis(limit: int = 5) -> list[GenRelease]:
 # 8.5.6 shipped, 8.5.5 moved to archives, our entry's releases/ URL
 # 404'd — heal_dead_urls + this archives walk together fix it).
 
-_PHP_ROWS: tuple[tuple[str, "re.Pattern[str]"], ...] = (
-    (
-        "https://windows.php.net/downloads/releases/",
-        re.compile(r'href="(php-(\d+\.\d+\.\d+)-nts-Win32-vs\d+-x64\.zip)"'),
-    ),
-    (
-        "https://windows.php.net/downloads/releases/archives/",
-        re.compile(r'href="(php-(\d+\.\d+\.\d+)-nts-Win32-vs\d+-x64\.zip)"'),
-    ),
-)
+_PHP_RELEASES = "https://windows.php.net/downloads/releases/"
+_PHP_ARCHIVES = "https://windows.php.net/downloads/releases/archives/"
+_PHP_FILE_RE = re.compile(r'href="(php-(\d+\.\d+\.\d+)-nts-Win32-vs\d+-x64\.zip)"')
 
 
 def generate_php(limit: int = 10) -> list[GenRelease]:
-    by_version: dict[str, GenRelease] = {}
-    for list_url, pattern in _PHP_ROWS:
-        try:
-            # follow_redirects: windows.php.net 302s every directory listing
-            # to downloads.php.net/~windows/. Without this flag the scraper
-            # parses the redirect's empty body and silently returns 0 hits.
-            r = httpx.get(
-                list_url,
-                timeout=HTTP_TIMEOUT,
-                headers={"User-Agent": DEFAULT_UA},
-                follow_redirects=True,
+    """The current patch of every branch, topped up to ``limit`` from archives.
+
+    The current patches ignore ``limit``: they carry the security fixes of the
+    older branches, which would otherwise lose their slot to archived patches
+    of the newest branch.
+    """
+    # Only releases/ has a checksum file; archives/ answers 404.
+    checksums = _checksums(f"{_PHP_RELEASES}sha256sum.txt")
+
+    def scrape_dir(list_url: str) -> dict[str, GenRelease]:
+        return {
+            version: GenRelease(
+                version=version,
+                major_minor=_major_minor(version),
+                downloads=[
+                    GenDownload(
+                        list_url + filename,
+                        "windows",
+                        "x64",
+                        "zip",
+                        "php.net",
+                        sha256=checksums.get(filename),
+                    )
+                ],
             )
-            r.raise_for_status()
-            for m in pattern.finditer(r.text):
-                filename, version = m.group(1), m.group(2)
-                # Prefer first encounter (releases/) over archives/ for
-                # the same patch, since releases/ is the canonical "current"
-                # location and we walk in row order.
-                if version in by_version:
-                    continue
-                by_version[version] = GenRelease(
-                    version=version,
-                    major_minor=_major_minor(version),
-                    downloads=[
-                        GenDownload(
-                            list_url + filename, "windows", "x64", "zip", "php.net"
-                        )
-                    ],
-                )
-        except Exception as exc:  # noqa: BLE001
-            log.warning("PHP scrape failed for %s: %s", list_url, exc)
-    # Sort descending by semver tuple, cap at limit. Limit applies AFTER
-    # both rows are merged so archives/ patches get a fair shot at the
-    # top-N when releases/ shows only one version per minor.
-    sorted_releases = sorted(
-        by_version.values(),
-        key=lambda r: tuple(int(x) for x in r.version.split(".")),
-        reverse=True,
-    )
-    return sorted_releases[:limit]
+            for filename, version in _PHP_FILE_RE.findall(_get(list_url).text)
+        }
+
+    def newest_first(releases: Iterable[GenRelease]) -> list[GenRelease]:
+        return sorted(releases, key=lambda r: _version_tuple(r.version), reverse=True)
+
+    current = scrape_dir(_PHP_RELEASES)
+    archived = scrape_dir(_PHP_ARCHIVES)
+    older = newest_first(r for v, r in archived.items() if v not in current)
+    room = max(0, limit - len(current))
+    return newest_first([*current.values(), *older[:room]])
 
 
 # ── Apache ─────────────────────────────────────────────────────────────
@@ -453,96 +397,83 @@ def generate_apache(limit: int = 5) -> list[GenRelease]:
     return _generate_from_binaries_repo("apache", limit=limit)
 
 
-# ── MariaDB (archive.mariadb.org) ──────────────────────────────────────
+# ── MariaDB ────────────────────────────────────────────────────────────
 #
-# The archive host serves an Apache-style open directory listing at /.
-# We scrape release directories matching `mariadb-X.Y.Z/`, filter to the
-# latest `limit` by semver-descending sort, then derive the direct
-# Windows zip URL from the known `winx64-packages/{name}.zip` pattern.
-# HEAD probe before adding so we never register a release whose
-# Windows build is missing upstream.
+# The archive lists previews and release candidates next to stable versions
+# without telling them apart ("13.2.1" is an RC), so what is stable and which
+# builds exist comes from the REST API. Downloads point at the archive, which
+# keeps every version.
 
-_MARIADB_RELEASE_PATTERN = re.compile(
-    r'href="mariadb-(\d+)\.(\d+)\.(\d+)/"',
-    re.IGNORECASE,
-)
+_MARIADB_API = "https://downloads.mariadb.org/rest-api/mariadb/"
+_MARIADB_ARCHIVE = "https://archive.mariadb.org/"
+_MARIADB_SERIES_RE = re.compile(r'href="mariadb-(\d+\.\d+)\.\d+/"')
+_MARIADB_UNSTABLE_RE = re.compile(r"(?i)\b(?:preview|alpha|beta|gamma|rc)\b")
+_MARIADB_OLDEST_CHECKED = (11, 0)
 
 
 def generate_mariadb(limit: int = 5) -> list[GenRelease]:
-    releases: list[GenRelease] = []
-    try:
-        r = httpx.get(
-            "https://archive.mariadb.org/",
-            timeout=HTTP_TIMEOUT,
-            headers={"User-Agent": DEFAULT_UA},
-        )
-        r.raise_for_status()
-    except Exception as exc:  # noqa: BLE001
-        log.warning("MariaDB scrape failed: %s", exc)
-        return releases
+    """The newest ``limit`` stable versions of every supported series.
 
-    seen: set[tuple[int, int, int]] = set()
-    parsed: list[tuple[int, int, int]] = []
-    for m in _MARIADB_RELEASE_PATTERN.finditer(r.text):
-        triple = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
-        if triple in seen:
-            continue
-        seen.add(triple)
-        parsed.append(triple)
+    Unstable versions are returned without downloads on the ``PRERELEASE``
+    channel, also for series that are no longer supported, so that versions
+    stored earlier as stable get withdrawn.
+    """
+    supported = {
+        major["release_id"]: major["release_status"] == "Stable"
+        for major in _get(_MARIADB_API).json()["major_releases"]
+    }
+    archived = {
+        series
+        for series in _MARIADB_SERIES_RE.findall(_get(_MARIADB_ARCHIVE).text)
+        if _version_tuple(series) >= _MARIADB_OLDEST_CHECKED
+    }
 
-    # Sort descending so we hand the UI the freshest stable builds first.
-    parsed.sort(reverse=True)
-
-    for major, minor, patch in parsed:
-        if len(releases) >= limit:
-            break
-        version = f"{major}.{minor}.{patch}"
-        url = (
-            f"https://archive.mariadb.org/mariadb-{version}/"
-            f"winx64-packages/mariadb-{version}-winx64.zip"
-        )
-        # HEAD probe so we don't register a directory that exists but whose
-        # Windows zip wasn't built (pre-10.x alpha betas, arch-only drops).
+    def fetch(series: str) -> dict[str, dict]:
         try:
-            head = httpx.head(url, timeout=httpx.Timeout(5.0, connect=5.0))
-            if head.status_code >= 400:
-                continue
-        except Exception:  # noqa: BLE001
-            continue
+            return _get(f"{_MARIADB_API}{series}/").json()["releases"]
+        except httpx.HTTPError as exc:
+            log.warning("MariaDB series %s not available: %s", series, exc)
+            return {}
 
-        downloads = [GenDownload(url, "windows", "x64", "zip", "mariadb.org")]
-        # nks-hub/webdev-console-binaries publishes a macOS arm64 source-
-        # build when upstream doesn't (archive.mariadb.org has no
-        # bintar-osx_arm64 for 11.x+). Probe it so Apple Silicon users
-        # get a binary in the catalog.
-        macos_url = _probe_wdc_binaries_asset(
-            "mariadb", version, "macos-arm64", "tar.gz"
-        )
-        if macos_url:
-            downloads.append(
+    all_series = sorted(supported.keys() | archived, key=_version_tuple, reverse=True)
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        listings = list(pool.map(fetch, all_series))
+
+    releases: list[GenRelease] = []
+    for series, listing in zip(all_series, listings):
+        stable = 0
+        # Feature builds have names such as "11.4.0 Vector".
+        plain = [v for v in listing if re.fullmatch(r"\d+\.\d+\.\d+", v)]
+        for version in sorted(plain, key=_version_tuple, reverse=True):
+            info = listing[version]
+            release = GenRelease(
+                version=version,
+                major_minor=series,
+                channel="stable",
+                released_at=info.get("date_of_release"),
+            )
+            if not supported.get(series, True) or _MARIADB_UNSTABLE_RE.search(
+                info["release_name"]
+            ):
+                release.channel = PRERELEASE
+                releases.append(release)
+                continue
+            filename = f"mariadb-{version}-winx64.zip"
+            build = next((f for f in info["files"] if f["file_name"] == filename), None)
+            if series not in supported or stable >= limit or build is None:
+                continue
+            stable += 1
+            release.downloads.append(
                 GenDownload(
-                    macos_url,
-                    "macos",
-                    "arm64",
-                    "tar.gz",
-                    "nks-hub/webdev-console-binaries",
+                    f"{_MARIADB_ARCHIVE}mariadb-{version}/winx64-packages/{filename}",
+                    "windows",
+                    "x64",
+                    "zip",
+                    "mariadb.org",
+                    sha256=build["checksum"]["sha256sum"],
                 )
             )
-
-        releases.append(
-            GenRelease(
-                version=version,
-                major_minor=_major_minor(version),
-                downloads=downloads,
-            )
-        )
-
-    # Additive: older MariaDB versions still in nks-hub/webdev-console-binaries
-    # (e.g. 11.4.4, 11.8.3) drop out of archive.mariadb.org's top-N listing
-    # as newer patch releases land, so the primary scrape misses them.
-    # Merge the binaries-repo tarballs back in so existing DB entries get
-    # their macos-arm64 asset even after they fall off upstream.
-    releases.extend(_generate_from_binaries_repo("mariadb", limit=limit))
+            releases.append(release)
     return releases
 
 
@@ -553,33 +484,25 @@ _NGINX_PATTERN = re.compile(r'href="(?:/download/)?(nginx-(\d+\.\d+\.\d+)\.zip)"
 
 
 def generate_nginx(limit: int = 5) -> list[GenRelease]:
-    releases: list[GenRelease] = []
-    try:
-        r = httpx.get(
-            "https://nginx.org/en/download.html",
-            timeout=HTTP_TIMEOUT,
-            headers={"User-Agent": DEFAULT_UA},
-        )
-        r.raise_for_status()
-        seen: set[str] = set()
-        for m in _NGINX_PATTERN.finditer(r.text):
-            filename, version = m.group(1), m.group(2)
-            if version in seen:
-                continue
-            seen.add(version)
-            url = f"https://nginx.org/download/{filename}"
-            releases.append(
-                GenRelease(
-                    version=version,
-                    major_minor=_major_minor(version),
-                    downloads=[GenDownload(url, "windows", "x64", "zip", "nginx.org")],
+    """nginx.org signs its zips but publishes no checksums, so none are set."""
+    page = _get("https://nginx.org/en/download.html").text
+    files = {version: filename for filename, version in _NGINX_PATTERN.findall(page)}
+    return [
+        GenRelease(
+            version=version,
+            major_minor=_major_minor(version),
+            downloads=[
+                GenDownload(
+                    f"https://nginx.org/download/{filename}",
+                    "windows",
+                    "x64",
+                    "zip",
+                    "nginx.org",
                 )
-            )
-            if len(releases) >= limit:
-                break
-    except Exception as exc:  # noqa: BLE001
-        log.warning("Nginx scrape failed: %s", exc)
-    return releases
+            ],
+        )
+        for version, filename in list(files.items())[:limit]
+    ]
 
 
 # ── MySQL Community Server ─────────────────────────────────────────────
@@ -605,189 +528,76 @@ def generate_postgresql(limit: int = 5) -> list[GenRelease]:
 
 # ── Node.js (nodejs.org) ──────────────────────────────────────────────
 
-_NODE_INDEX_URL = "https://nodejs.org/dist/index.json"
+_NODE_DIST = "https://nodejs.org/dist"
+# "files" entry in index.json -> file name suffix and platform
+_NODE_BUILDS: dict[str, tuple[str, Triple]] = {
+    "win-x64-zip": ("win-x64.zip", ("windows", "x64", "zip")),
+    "linux-x64": ("linux-x64.tar.xz", ("linux", "x64", "tar.xz")),
+    "osx-arm64-tar": ("darwin-arm64.tar.gz", ("macos", "arm64", "tar.gz")),
+    "osx-x64-tar": ("darwin-x64.tar.gz", ("macos", "x64", "tar.gz")),
+}
 
 
 def generate_node(limit: int = 5) -> list[GenRelease]:
     releases: list[GenRelease] = []
-    try:
-        r = httpx.get(
-            _NODE_INDEX_URL,
-            timeout=HTTP_TIMEOUT,
-            headers={"User-Agent": DEFAULT_UA},
-        )
-        r.raise_for_status()
-        data = r.json()
-    except Exception as exc:  # noqa: BLE001
-        log.warning("Node.js fetch failed: %s", exc)
-        return releases
-
-    # index.json is sorted newest-first. Each entry has:
-    # {"version":"v22.15.0","date":"...","files":["win-x64-zip","linux-x64",...], ...}
-    for entry in data:
+    for entry in _get(f"{_NODE_DIST}/index.json").json():  # newest first
         if len(releases) >= limit:
             break
-        version_raw = entry.get("version", "")
-        if not version_raw.startswith("v"):
+        tag = entry.get("version", "")
+        builds = [b for f, b in _NODE_BUILDS.items() if f in entry.get("files", [])]
+        if not tag.startswith("v") or is_prerelease_version(tag) or not builds:
             continue
-        version = version_raw[1:]  # strip leading 'v'
-        files = entry.get("files", [])
-
-        downloads: list[GenDownload] = []
-        # Windows x64 zip
-        if "win-x64-zip" in files:
+        checksums = _checksums(f"{_NODE_DIST}/{tag}/SHASUMS256.txt")
+        downloads = []
+        for suffix, (os_, arch, archive_type) in builds:
+            filename = f"node-{tag}-{suffix}"
             downloads.append(
                 GenDownload(
-                    url=f"https://nodejs.org/dist/{version_raw}/node-{version_raw}-win-x64.zip",
-                    os="windows",
-                    arch="x64",
-                    archive_type="zip",
-                    source="nodejs.org",
+                    f"{_NODE_DIST}/{tag}/{filename}",
+                    os_,
+                    arch,
+                    archive_type,
+                    "nodejs.org",
+                    sha256=checksums.get(filename),
                 )
             )
-        # Linux x64 tar.xz
-        if "linux-x64" in files:
-            downloads.append(
-                GenDownload(
-                    url=f"https://nodejs.org/dist/{version_raw}/node-{version_raw}-linux-x64.tar.xz",
-                    os="linux",
-                    arch="x64",
-                    archive_type="tar.xz",
-                    source="nodejs.org",
-                )
-            )
-        # macOS arm64
-        if "osx-arm64-tar" in files:
-            downloads.append(
-                GenDownload(
-                    url=f"https://nodejs.org/dist/{version_raw}/node-{version_raw}-darwin-arm64.tar.gz",
-                    os="macos",
-                    arch="arm64",
-                    archive_type="tar.gz",
-                    source="nodejs.org",
-                )
-            )
-        # macOS x64
-        if "osx-x64-tar" in files:
-            downloads.append(
-                GenDownload(
-                    url=f"https://nodejs.org/dist/{version_raw}/node-{version_raw}-darwin-x64.tar.gz",
-                    os="macos",
-                    arch="x64",
-                    archive_type="tar.gz",
-                    source="nodejs.org",
-                )
-            )
-
-        if not downloads:
-            continue
-
-        # Determine channel: even major = LTS (once it reaches LTS status)
-        lts = entry.get("lts")
-        channel = "lts" if lts else "stable"
-
+        version = tag.removeprefix("v")
         releases.append(
             GenRelease(
                 version=version,
                 major_minor=_major_minor(version),
-                channel=channel,
+                channel="lts" if entry.get("lts") else "stable",
+                released_at=entry.get("date"),
                 downloads=downloads,
             )
         )
-
     return releases
 
 
 # ── composer (getcomposer.org / GitHub) ────────────────────────────────
-#
-# composer.phar is a PHP archive that runs on every platform identically —
-# there are no per-OS or per-arch builds.  We use the GitHub releases API
-# (composer/composer) to enumerate tagged versions and derive the canonical
-# download URL from getcomposer.org.  A SHA-256 sidecar is available at
-# <url>.sha256sum but is not fetched here (the catalog stores the URL, not
-# the checksum).  We emit three GenDownload entries per release — one for
-# each supported OS — all pointing to the same .phar URL, so the catalog
-# can surface the tool regardless of which OS filter the UI applies.
 
 
 def generate_composer(limit: int = 5) -> list[GenRelease]:
+    """One composer.phar runs everywhere, so it is listed once per OS."""
     releases: list[GenRelease] = []
     for rel in _github_releases("composer/composer", limit=limit):
-        tag = rel.get("tag_name", "").lstrip("v")
-        if not tag:
-            continue
-        phar_url = f"https://getcomposer.org/download/{tag}/composer.phar"
-        downloads: list[GenDownload] = [
-            GenDownload(phar_url, "windows", "x64", "phar", "getcomposer.org"),
-            GenDownload(phar_url, "linux", "x64", "phar", "getcomposer.org"),
-            GenDownload(phar_url, "macos", "x64", "phar", "getcomposer.org"),
-        ]
+        version = rel["tag_name"].removeprefix("v")
+        url = f"https://getcomposer.org/download/{version}/composer.phar"
+        sha256 = _checksums(f"{url}.sha256sum").get("composer.phar")
         releases.append(
             GenRelease(
-                version=tag,
-                major_minor=_major_minor(tag),
+                version=version,
+                major_minor=_major_minor(version),
                 channel="stable",
                 released_at=(rel.get("published_at") or "")[:10] or None,
-                downloads=downloads,
+                downloads=[
+                    GenDownload(
+                        url, os_, "x64", "phar", "getcomposer.org", sha256=sha256
+                    )
+                    for os_ in ("windows", "linux", "macos")
+                ],
             )
         )
-    return releases
-
-
-# ── mkcert ─────────────────────────────────────────────────────────────
-#
-# FiloSottile/mkcert publishes its releases on GitHub with one single
-# statically-linked binary per OS/arch triplet (no tarball, no archive).
-# As of v1.4.4 the asset naming pattern is:
-#   mkcert-v1.4.4-linux-amd64
-#   mkcert-v1.4.4-linux-arm64
-#   mkcert-v1.4.4-darwin-amd64
-#   mkcert-v1.4.4-darwin-arm64
-#   mkcert-v1.4.4-windows-amd64.exe
-#   mkcert-v1.4.4-windows-arm64.exe
-#
-# WDC's ssl plugin wraps mkcert transparently; adding a generator here
-# lets `refresh` pull upstream tags so the catalog can surface newer
-# v1.5.x releases once FiloSottile cuts them (binaries-repo mirror via
-# build-mkcert.yml PR #17 already covers the same 5 triplets).
-
-
-def generate_mkcert(limit: int = 5) -> list[GenRelease]:
-    releases: list[GenRelease] = []
-    for rel in _github_releases("FiloSottile/mkcert", limit=limit):
-        tag = rel.get("tag_name", "").lstrip("v")
-        if not tag:
-            continue
-        downloads: list[GenDownload] = []
-        for asset in rel.get("assets", []):
-            name: str = asset.get("name", "")
-            url: str = asset.get("browser_download_url", "")
-            if not url:
-                continue
-            # mkcert ships bare binaries — no archive, no extension on
-            # Unix. archive_type "bin" mirrors how generate_cloudflared
-            # tags its own bare cloudflared binaries.
-            if name.endswith("-linux-amd64"):
-                downloads.append(GenDownload(url, "linux", "x64", "bin", "github"))
-            elif name.endswith("-linux-arm64"):
-                downloads.append(GenDownload(url, "linux", "arm64", "bin", "github"))
-            elif name.endswith("-darwin-amd64"):
-                downloads.append(GenDownload(url, "macos", "x64", "bin", "github"))
-            elif name.endswith("-darwin-arm64"):
-                downloads.append(GenDownload(url, "macos", "arm64", "bin", "github"))
-            elif name.endswith("-windows-amd64.exe"):
-                downloads.append(GenDownload(url, "windows", "x64", "exe", "github"))
-            elif name.endswith("-windows-arm64.exe"):
-                downloads.append(GenDownload(url, "windows", "arm64", "exe", "github"))
-        if downloads:
-            releases.append(
-                GenRelease(
-                    version=tag,
-                    major_minor=_major_minor(tag),
-                    released_at=(rel.get("published_at") or "")[:10] or None,
-                    downloads=downloads,
-                )
-            )
     return releases
 
 
@@ -814,12 +624,19 @@ def available_generators() -> Iterable[str]:
     return GENERATORS.keys()
 
 
-def run_generator(app_id: str, limit: int = 5) -> list[GenRelease]:
+def scrape(app_id: str, limit: int = 5) -> tuple[list[GenRelease], str | None]:
+    """Run the generator of ``app_id``. Returns its releases and, when the
+    upstream failed or no longer looks as expected, an error message."""
     gen = GENERATORS.get(app_id.lower())
     if gen is None:
-        return []
+        return [], None
     try:
-        return gen(limit)
-    except Exception as exc:  # noqa: BLE001
-        log.warning("Generator for %s threw: %s", app_id, exc)
-        return []
+        releases = gen(limit)
+    except Exception as exc:  # noqa: BLE001 - upstream may answer with anything
+        log.warning("Generator for %s failed: %s", app_id, exc)
+        return [], f"{type(exc).__name__}: {exc}"
+    return releases, None if releases else "upstream listed no releases"
+
+
+def run_generator(app_id: str, limit: int = 5) -> list[GenRelease]:
+    return scrape(app_id, limit)[0]

@@ -31,6 +31,7 @@ class TTLCache:
         self._ttl = ttl_seconds
         self._lock = RLock()
         self._store: dict[str, _TTLEntry] = {}
+        self._sweep_at = 1000
 
     def get(self, key: str) -> Optional[Any]:
         now = time.monotonic()
@@ -43,7 +44,15 @@ class TTLCache:
     def set(self, key: str, value: Any, *, ttl: Optional[float] = None) -> None:
         expires = time.monotonic() + (ttl if ttl is not None else self._ttl)
         with self._lock:
+            if len(self._store) >= self._sweep_at:
+                self._drop_expired()
             self._store[key] = _TTLEntry(value, expires)
+
+    def _drop_expired(self) -> None:
+        now = time.monotonic()
+        self._store = {k: e for k, e in self._store.items() if e.expires > now}
+        # Doubling keeps the sweep from running on every set() of a full cache.
+        self._sweep_at = max(1000, 2 * len(self._store))
 
     def get_or_compute(self, key: str, compute: Callable[[], Any]) -> Any:
         hit = self.get(key)

@@ -9,17 +9,18 @@ from __future__ import annotations
 
 import json
 import re
-from types import SimpleNamespace
 
 import httpx
 import pytest
 from app.generators import (
     GENERATORS,
+    PRERELEASE,
     GenRelease,
     _github_releases,
     available_generators,
     is_prerelease_version,
     run_generator,
+    scrape,
     generate_apache,
     generate_mysql,
     generate_composer,
@@ -144,7 +145,6 @@ class Upstream:
 
     def __init__(self) -> None:
         self.pages: dict[str, object] = {}
-        self.head_ok: set[str] = set()
         self.requested: list[str] = []
         self.error: Exception | None = None
 
@@ -313,8 +313,48 @@ NODE_INDEX = [
 
 MARIADB_ARCHIVE_PAGE = "".join(
     f'<a href="mariadb-{v}/">mariadb-{v}/</a>\n'
-    for v in ("10.0", "10.0.0", "11.8.3", "12.0.2", "13.1.1", "13.1.1")
+    for v in ("10.0", "10.0.0", "11.8.9", "12.0.1", "12.0.2", "13.1.1", "13.2.0")
 )
+MARIADB_SERIES = {
+    "13.2": ("RC", {"13.2.0": "MariaDB Server 13.2.0 RC"}),
+    "13.1": (
+        "Stable",
+        {
+            "13.1.2": "MariaDB Server 13.1.2",
+            "13.1.1": "MariaDB Server 13.1.1 RC",
+        },
+    ),
+    "11.8": (
+        "Stable",
+        {
+            "11.8.10": "MariaDB Server 11.8.10",
+            "11.8.9": "MariaDB Server 11.8.9",
+            "11.8.0 Vector": "MariaDB Server 11.8.0 Vector",
+        },
+    ),
+    # No longer supported, so missing from the list of major releases.
+    "12.0": (
+        None,
+        {
+            "12.0.2": "MariaDB Server 12.0.2",
+            "12.0.1": "MariaDB Server 12.0.1 RC",
+        },
+    ),
+}
+
+
+def _mariadb_release(version: str, name: str) -> dict:
+    return {
+        "release_name": name,
+        "date_of_release": "2026-11-16",
+        "files": [
+            {
+                "file_name": f"mariadb-{version}-winx64.zip",
+                "checksum": {"sha256sum": "ab" * 32},
+            }
+        ],
+    }
+
 
 PHP_RELEASES_PAGE = '<a href="php-8.5.9-nts-Win32-vs17-x64.zip">php-8.5.9</a><a href="php-8.4.19-nts-Win32-vs17-x64.zip">php-8.4.19</a>'
 PHP_ARCHIVES_PAGE = (
@@ -378,24 +418,32 @@ def upstream(monkeypatch) -> Upstream:
     up.serve("archive.mariadb.org/", MARIADB_ARCHIVE_PAGE)
     up.serve("windows.php.net/downloads/releases/", PHP_RELEASES_PAGE)
     up.serve("windows.php.net/downloads/releases/archives/", PHP_ARCHIVES_PAGE)
-    up.head_ok.update(
+    up.serve(
+        "rest-api/mariadb/",
         {
-            "mariadb-13.1.1-winx64.zip",
-            "mariadb-11.8.3-winx64.zip",
-            "binaries-mariadb-13.1.1/mariadb-13.1.1-macos-arm64.tar.gz",
-        }
+            "major_releases": [
+                {"release_id": series, "release_status": state}
+                for series, (state, _) in MARIADB_SERIES.items()
+                if state
+            ]
+        },
     )
+    for series, (_, versions) in MARIADB_SERIES.items():
+        up.serve(
+            f"rest-api/mariadb/{series}/",
+            {"releases": {v: _mariadb_release(v, n) for v, n in versions.items()}},
+        )
+    up.serve(
+        "windows.php.net/downloads/releases/sha256sum.txt",
+        f"{'cd' * 32} *php-8.5.9-nts-Win32-vs17-x64.zip\r\n",
+    )
+    up.serve("SHASUMS256.txt", f"{'ef' * 32}  node-v26.12.1-win-x64.zip\n")
+    up.serve("composer.phar.sha256sum", f"{'12' * 32}  composer.phar\n")
 
     monkeypatch.setattr(
         "app.generators.httpx.get", lambda url, **kw: _Page(up.body(url))
     )
     monkeypatch.setattr("app.generators._github_json", lambda path: up.body(path))
-    monkeypatch.setattr(
-        "app.generators.httpx.head",
-        lambda url, **kw: SimpleNamespace(
-            status_code=200 if any(f in url for f in up.head_ok) else 404
-        ),
-    )
     return up
 
 
@@ -436,7 +484,49 @@ class TestNodeGenerator:
         assert "0.1.0" not in {r.version for r in generate_node(limit=5)}
 
 
+class TestScrape:
+    def test_reports_why_the_upstream_failed(self, upstream):
+        upstream.error = httpx.ConnectError("simulated network failure")
+        assert scrape("nginx") == ([], "ConnectError: simulated network failure")
+
+    def test_an_empty_listing_is_an_error(self, upstream):
+        upstream.serve("nginx.org/en/download.html", "<html>new layout</html>")
+        assert scrape("nginx") == ([], "upstream listed no releases")
+
+
+class TestPublishedHashes:
+    @pytest.mark.parametrize(
+        ("app_id", "version", "expected"),
+        [
+            ("php", "8.5.9", "cd"),
+            ("node", "26.12.1", "ef"),
+            ("composer", "2.10.1", "12"),
+        ],
+    )
+    def test_checksum_files(self, upstream, app_id, version, expected):
+        release = next(r for r in run_generator(app_id, 5) if r.version == version)
+        assert release.downloads[0].sha256 == expected * 32
+
+    def test_github_digest_and_size(self, upstream):
+        release = _mailpit("v1.33.0")
+        for asset in release["assets"]:
+            asset.update(size=11_000_000, digest="sha256:" + "AA" * 32)
+        upstream.github("axllent/mailpit", [release])
+        dl = run_generator("mailpit", 1)[0].downloads[0]
+        assert (dl.size_bytes, dl.sha256) == (11_000_000, "aa" * 32)
+
+    def test_missing_checksum_file_does_not_drop_the_release(self, upstream):
+        del upstream.pages["SHASUMS256.txt"]
+        assert run_generator("node", 1)[0].downloads[0].sha256 is None
+
+
 class TestPHPGenerator:
+    def test_current_patch_of_every_branch_beats_the_limit(self, upstream):
+        """A limit of one used to drop the security release of PHP 8.4."""
+        from app.generators import generate_php
+
+        assert [r.version for r in generate_php(limit=1)] == ["8.5.9", "8.4.19"]
+
     def test_generate_php_returns_list(self, upstream):
         from app.generators import generate_php
 
@@ -554,58 +644,42 @@ class TestPHPGenerator:
 
 
 class TestMariaDBGenerator:
-    def test_generate_mariadb_returns_list(self, upstream):
-        """generate_mariadb merges 3 sources: archive.mariadb.org (win zip),
-        the per-version binaries-repo macOS probe, and a final
-        _generate_from_binaries_repo pass that re-adds older versions
-        that fell off upstream. Every release's downloads must carry at
-        least ONE recognised source string — either `mariadb.org` (win
-        zip) or `nks-hub/webdev-console-binaries` (macos-arm64 tarball)."""
+    def test_offers_only_stable_versions_with_a_windows_zip(self, upstream):
+        """The archive lists the RC 13.2.0 like any other version."""
         from app.generators import generate_mariadb
 
-        result = generate_mariadb(limit=3)
-        assert [r.version for r in result] == ["13.1.1", "11.8.3", "11.4.4"]
-        for rel in result:
-            assert isinstance(rel, GenRelease)
-            sources = {dl.source for dl in rel.downloads}
-            assert sources & {"mariadb.org", "nks-hub/webdev-console-binaries"}, (
-                f"unexpected sources {sources}"
-            )
+        offered = [r.version for r in generate_mariadb(limit=5) if r.downloads]
+        assert offered == ["13.1.2", "11.8.10", "11.8.9"]
 
-    def test_generate_mariadb_windows_download_is_zip(self, upstream):
-        """The upstream archive.mariadb.org path always returns a Windows
-        zip — when that download exists in the merged output, its metadata
-        must match (os=windows, arch=x64, archive_type=zip). macOS entries
-        from the binaries-repo pass are tar.gz and are intentionally
-        skipped here — they're exercised elsewhere."""
+    def test_marks_unstable_versions_so_stored_ones_are_withdrawn(self, upstream):
         from app.generators import generate_mariadb
 
-        upstream_downloads = [
-            dl
-            for rel in generate_mariadb(limit=3)
-            for dl in rel.downloads
-            if dl.source == "mariadb.org"
-        ]
-        assert len(upstream_downloads) == 2
-        for dl in upstream_downloads:
-            assert dl.archive_type == "zip"
-            assert dl.os == "windows"
-            assert dl.arch == "x64"
-
-    def test_generate_mariadb_skips_versions_without_a_windows_build(self, upstream):
-        from app.generators import generate_mariadb
-
-        assert "12.0.2" not in {r.version for r in generate_mariadb(limit=10)}
-
-    def test_generate_mariadb_adds_the_macos_arm64_build_when_it_exists(self, upstream):
-        from app.generators import generate_mariadb
-
-        by_version = {
-            r.version: {(d.os, d.arch) for d in r.downloads}
-            for r in generate_mariadb(limit=3)
+        channels = {r.version: r.channel for r in generate_mariadb(limit=5)}
+        assert channels == {
+            "13.2.0": PRERELEASE,
+            "13.1.2": "stable",
+            "13.1.1": PRERELEASE,
+            "12.0.1": PRERELEASE,
+            "11.8.10": "stable",
+            "11.8.9": "stable",
         }
-        assert ("macos", "arm64") in by_version["13.1.1"]
-        assert ("macos", "arm64") not in by_version["11.8.3"]
+
+    def test_limit_applies_per_series_so_lts_patches_are_not_lost(self, upstream):
+        from app.generators import generate_mariadb
+
+        offered = [r.version for r in generate_mariadb(limit=1) if r.downloads]
+        assert offered == ["13.1.2", "11.8.10"]
+
+    def test_download_points_at_the_archive_with_the_published_hash(self, upstream):
+        from app.generators import generate_mariadb
+
+        (dl,) = next(r for r in generate_mariadb() if r.version == "11.8.9").downloads
+        assert dl.url == (
+            "https://archive.mariadb.org/mariadb-11.8.9/winx64-packages/"
+            "mariadb-11.8.9-winx64.zip"
+        )
+        assert (dl.os, dl.arch, dl.archive_type) == ("windows", "x64", "zip")
+        assert dl.sha256 == "ab" * 32
 
 
 class TestPostgreSQLGenerator:
@@ -797,6 +871,7 @@ class TestPrereleaseVersion:
             "3.0.0alpha1",
             "8.5.0RC1",
             "2.10.0-BETA2",
+            "v27.0.0-alpha.0.5.0",
         ],
     )
     def test_alpha_beta_rc_are_prereleases(self, version):
@@ -828,9 +903,10 @@ class TestGithubReleasesStableOnly:
             "100",
         ]
 
-    def test_upstream_failure_gives_empty_list(self, upstream):
-        upstream.error = RuntimeError("simulated network failure")
-        assert _github_releases("composer/composer") == []
+    def test_upstream_failure_is_raised(self, upstream):
+        upstream.error = httpx.ConnectError("simulated network failure")
+        with pytest.raises(httpx.ConnectError):
+            _github_releases("composer/composer")
 
 
 class TestComposerGenerator:
@@ -898,6 +974,8 @@ class TestGenReleaseStructure:
         releases = run_generator(app_id, limit=2)
         assert releases, f"{app_id}: recorded upstream produced no release"
         for rel in releases:
+            if rel.channel == PRERELEASE:
+                continue
             assert isinstance(rel, GenRelease)
             assert rel.version and not rel.version.startswith("v")
             assert not is_prerelease_version(rel.version)

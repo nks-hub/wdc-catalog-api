@@ -11,6 +11,9 @@ The job is additive — existing release rows are preserved and only new
 behavior as of the 2026-04-23 fix). Admin hand-edits to URLs are not
 overwritten by the scrape.
 
+Every run leaves a ``SchedulerRun(job="catalog_autogen")`` row. Its error names
+the upstreams that failed, which raises the failure banner in the admin UI.
+
 Disable by setting ``NKS_WDC_DISABLE_CATALOG_AUTOGEN=1`` in the
 container env. The cron is wired into the same APScheduler loop used
 by the retention + backup jobs (``app.retention.start_scheduler``).
@@ -20,11 +23,22 @@ from __future__ import annotations
 
 import logging
 import os
+import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
+
+import httpx
+from sqlalchemy.orm import Session
 
 from .db import session_factory
-from .generators import GENERATORS, _generate_from_binaries_repo, run_generator
-from .service import apply_generated_releases
+from .generators import (
+    GENERATORS,
+    _generate_from_binaries_repo,
+    own_build_releases,
+    scrape,
+)
+from .retention import _write_scheduler_run
+from .service import apply_generated_releases, list_apps
 
 log = logging.getLogger(__name__)
 
@@ -37,68 +51,76 @@ class AutogenOutcome:
     error: str | None = None
 
 
-def run_catalog_autogen(limit_per_app: int = 10) -> list[AutogenOutcome]:
-    """Regenerate every app with a registered generator, then layer in
-    everything we've built ourselves in ``nks-hub/webdev-console-binaries``.
+def refresh_app(
+    db: Session, app_id: str, limit: int, own_builds: list[dict] | None = None
+) -> AutogenOutcome:
+    """Merge the vendor's releases and then our own builds into the catalog.
 
-    Two-pass strategy:
-      1. Primary upstream scraper (GENERATORS[app_id]) — fresh versions
-         from the canonical source (archive.mariadb.org,
-         php.net, etc.).
-      2. Binaries-repo fallback — every ``binaries-<app>-<version>`` tag
-         we've published, so versions we've source-built but that fell
-         off the upstream top-N listing still land in the catalog with
-         all their platform assets (macos-arm64, linux-x64, windows-x64).
-
-    ``apply_generated_releases`` merges by ``(os, arch, archive_type)`` so
-    the second pass never duplicates existing downloads.
-
-    ``limit_per_app`` caps how many releases each generator walks — higher
-    catches older versions that gained a macos/arm64 source-build after
-    the fact, lower keeps runtime bounded for rate-limited upstreams.
-    Tune via ``NKS_WDC_CATALOG_AUTOGEN_LIMIT``.
+    Our builds are applied even when the vendor's site failed. Without
+    ``own_builds`` the listing of our repo is fetched here.
     """
+    releases, error = scrape(app_id, limit)
+    try:
+        releases = releases + _generate_from_binaries_repo(
+            app_id, own_builds=own_builds
+        )
+    except httpx.HTTPError as exc:
+        error = error or f"own builds: {exc}"
+    inserted = apply_generated_releases(db, app_id, releases, heal_dead_urls=True)
+    return AutogenOutcome(app_id, len(releases), inserted, error)
+
+
+def run_catalog_autogen(limit_per_app: int = 10) -> list[AutogenOutcome]:
+    """Refresh every app that has a generator and record the run.
+
+    ``limit_per_app`` caps how many releases each generator walks. Tune it
+    with ``NKS_WDC_CATALOG_AUTOGEN_LIMIT``.
+    """
+    started = datetime.now(timezone.utc).replace(tzinfo=None)
+    t0 = time.monotonic()
     outcomes: list[AutogenOutcome] = []
-    # Union of GENERATORS + any app already present in the DB — covers
-    # apps like redis/apache that have a binaries-repo release but whose
-    # primary generator we skip, plus apps the admin added manually.
-    all_apps = set(GENERATORS.keys())
-    for app_id in sorted(all_apps):
+    listing_error = None
+    own_builds: list[dict] = []
+    try:
+        own_builds = own_build_releases()
+    except httpx.HTTPError as exc:
+        listing_error = f"own builds: {exc}"
+        log.warning("catalog autogen: %s", listing_error)
+
+    with session_factory() as db:
+        catalogued = {app.id for app in list_apps(db)}
+    for app_id in sorted(GENERATORS.keys() & catalogued):
         try:
-            primary: list = []
-            try:
-                primary = run_generator(app_id, limit=limit_per_app)
-            except Exception as exc:  # noqa: BLE001
-                log.warning("catalog autogen primary %s failed: %s", app_id, exc)
-            # Fallback is always consulted so a broken upstream (rate
-            # limit, DNS flap, HTML layout change) can't hide our own
-            # published binaries from the catalog.
-            fallback = _generate_from_binaries_repo(app_id, limit=100)
-            combined = primary + fallback
-            # heal_dead_urls=True opts the cron into HEAD-probe URL repair
-            # for stored entries whose upstream location moved (e.g. php.net
-            # archives a previous patch when a new one ships). Working URLs
-            # — admin hand-edits or upstream-stable links — are never touched.
             with session_factory() as db:
-                inserted = apply_generated_releases(
-                    db, app_id, combined, heal_dead_urls=True
-                )
-                db.commit()
-            outcomes.append(
-                AutogenOutcome(app_id=app_id, scraped=len(combined), inserted=inserted)
-            )
-            log.info(
-                "catalog autogen: %s primary=%d binaries-repo=%d inserted=%d",
-                app_id,
-                len(primary),
-                len(fallback),
-                inserted,
-            )
-        except Exception as exc:  # noqa: BLE001 — log + continue, one bad upstream shouldn't halt others
-            outcomes.append(
-                AutogenOutcome(app_id=app_id, scraped=0, inserted=0, error=str(exc))
-            )
-            log.warning("catalog autogen: %s failed: %s", app_id, exc)
+                outcome = refresh_app(db, app_id, limit_per_app, own_builds)
+        except Exception as exc:  # noqa: BLE001 - one bad app must not stop the rest
+            log.exception("catalog autogen: %s failed", app_id)
+            outcome = AutogenOutcome(app_id, 0, 0, str(exc))
+        log.info(
+            "catalog autogen: %s scraped=%d inserted=%d error=%s",
+            app_id,
+            outcome.scraped,
+            outcome.inserted,
+            outcome.error,
+        )
+        outcomes.append(outcome)
+
+    errors = [f"{o.app_id}: {o.error}" for o in outcomes if o.error]
+    if listing_error:
+        errors.insert(0, listing_error)
+    with session_factory() as db:
+        _write_scheduler_run(
+            db,
+            job="catalog_autogen",
+            started_at=started,
+            duration_ms=int((time.monotonic() - t0) * 1000),
+            summary={
+                "apps": len(outcomes),
+                "inserted": sum(o.inserted for o in outcomes),
+            },
+            error="; ".join(errors) or None,
+        )
+        db.commit()
     return outcomes
 
 
@@ -135,6 +157,7 @@ def _limit_from_env() -> int:
 
 __all__ = [
     "AutogenOutcome",
+    "refresh_app",
     "run_catalog_autogen",
     "_scheduled_catalog_autogen",
 ]

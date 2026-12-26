@@ -32,12 +32,11 @@ from .db import DeviceConfig, DeviceSnapshot, _engine, get_session
 from .device_ids import normalize_device_id
 from .device_store import delete_device, restore_snapshot
 from .devices import SELF_REGISTERED_ROLES
-from .generators import GENERATORS, run_generator
+from .generators import GENERATORS
 from .identity import can_use_admin_ui, ensure_paired_account, get_user, paired_account
 from .service import (
     add_download,
     add_release,
-    apply_generated_releases,
     create_app as svc_create_app,
     delete_app as svc_delete_app,
     delete_download,
@@ -469,13 +468,16 @@ def admin_add_release(
 ) -> RedirectResponse:
     from . import audit as _audit
 
-    rel = add_release(
-        db,
-        app_id,
-        version,
-        channel=channel,
-        released_at=released_at or None,
-    )
+    try:
+        rel = add_release(
+            db,
+            app_id,
+            version.strip(),
+            channel=channel,
+            released_at=released_at or None,
+        )
+    except ValueError as exc:
+        return _redirect(f"/admin/apps/{app_id}", "error", str(exc))
     if not rel:
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"Unknown app '{app_id}'")
     acct = ensure_paired_account(db, username)
@@ -543,15 +545,19 @@ def admin_add_download(
     rel = db.get(ReleaseModel, release_id)
     if not rel:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Unknown release")
-    dl = add_download(
-        db,
-        release_id,
-        url=url,
-        os=os,
-        arch=arch,
-        archive_type=archive_type,
-        source=source,
-    )
+    app_id = rel.app_id
+    try:
+        dl = add_download(
+            db,
+            release_id,
+            url=url.strip(),
+            os=os,
+            arch=arch,
+            archive_type=archive_type,
+            source=source,
+        )
+    except ValueError as exc:
+        return _redirect(f"/admin/apps/{app_id}", "error", str(exc))
     acct = ensure_paired_account(db, username)
     _audit.emit(
         db,
@@ -631,21 +637,9 @@ def admin_auto_generate(
         return _redirect(
             f"/admin/apps/{app_id}", "error", f"No generator for '{app_id}'"
         )
-    # Mirror the two-pass strategy used by the daily catalog_autogen job:
-    # primary upstream scrape + nks-hub/webdev-console-binaries fallback,
-    # merged via apply_generated_releases. Keeps manual admin clicks
-    # consistent with the scheduled run — no "worked on cron, blank on
-    # button" surprise.
-    from .generators import _generate_from_binaries_repo
+    from .catalog_autogen import refresh_app
 
-    primary = run_generator(app_id, limit=limit)
-    fallback = _generate_from_binaries_repo(app_id, limit=100)
-    releases = primary + fallback
-    # heal_dead_urls=True so the manual Auto-generate button also
-    # repairs entries pinned at upstream-archived locations (matches
-    # the daily cron behavior — no surprise that cron heals but the
-    # manual click does not).
-    inserted = apply_generated_releases(db, app_id, releases, heal_dead_urls=True)
+    outcome = refresh_app(db, app_id.lower(), max(1, min(limit, 100)))
 
     acct = ensure_paired_account(db, username)
     _audit.emit(
@@ -657,14 +651,21 @@ def admin_auto_generate(
         resource_id=app_id,
         detail={
             "limit": limit,
-            "scraped": len(releases),
-            "inserted": inserted,
+            "scraped": outcome.scraped,
+            "inserted": outcome.inserted,
+            "error": outcome.error,
         },
     )
+    message = (
+        f"Auto-generated: {outcome.inserted} new release(s) "
+        f"from {outcome.scraped} scraped"
+    )
+    if outcome.error:
+        return _redirect(
+            f"/admin/apps/{app_id}", "error", f"{message}. {outcome.error}"
+        )
     return _redirect(
-        f"/admin/apps/{app_id}",
-        "success" if inserted else "info",
-        f"Auto-generated: {inserted} new release(s) from {len(releases)} scraped",
+        f"/admin/apps/{app_id}", "success" if outcome.inserted else "info", message
     )
 
 

@@ -15,10 +15,17 @@ from pathlib import Path
 
 import httpx
 from sqlalchemy import delete, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from .db import App, Download, Release
-from .generators import GenRelease, is_prerelease_version
+from .generators import (
+    OWN_BUILDS_REPO,
+    PRERELEASE,
+    GenDownload,
+    GenRelease,
+    is_prerelease_version,
+)
 from .schemas import AppDoc, CatalogDocument, DownloadDoc, ReleaseDoc
 
 log = logging.getLogger(__name__)
@@ -72,6 +79,8 @@ def _version_key(version: str) -> tuple[int, ...]:
 def _app_to_schema(app: App) -> AppDoc:
     releases = []
     for r in sorted(app.releases, key=lambda r: _version_key(r.version), reverse=True):
+        if r.channel == PRERELEASE:
+            continue
         if r.channel == "stable" and is_prerelease_version(r.version):
             continue  # stored by an older generator that did not filter pre-releases
         downloads = _offerable_downloads(app.id, r.downloads)
@@ -132,6 +141,17 @@ def _invalidate_catalog_cache() -> None:
         pass
 
 
+def _insert(db: Session, row: App | Release | Download, duplicate: str) -> None:
+    """Commit a new row. A row that already exists raises ValueError."""
+    db.add(row)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise ValueError(duplicate)
+    _invalidate_catalog_cache()
+
+
 def create_app(
     db: Session,
     *,
@@ -153,9 +173,7 @@ def create_app(
         homepage=homepage,
         license=license,
     )
-    db.add(app)
-    db.commit()
-    _invalidate_catalog_cache()
+    _insert(db, app, f"App '{app_id}' already exists")
     return app
 
 
@@ -216,9 +234,7 @@ def add_release(
         channel=channel,
         released_at=released_at,
     )
-    db.add(rel)
-    db.commit()
-    _invalidate_catalog_cache()
+    _insert(db, rel, f"Version {version} already exists")
     return rel
 
 
@@ -246,6 +262,8 @@ def add_download(
     rel = db.get(Release, release_id)
     if not rel:
         return None
+    if not url.startswith(("https://", "http://")):
+        raise ValueError("Download URL must start with https:// or http://")
     dl = Download(
         release_id=rel.id,
         url=url,
@@ -255,9 +273,7 @@ def add_download(
         source=source,
         headers=headers,
     )
-    db.add(dl)
-    db.commit()
-    _invalidate_catalog_cache()
+    _insert(db, dl, f"This release already has a {os}/{arch} {archive_type}")
     return dl
 
 
@@ -305,7 +321,7 @@ def _url_is_alive(url: str, *, timeout_seconds: float = 8.0) -> bool:
 # EOL branches (e.g. PHP2Shell fixes for Windows PHP 5.6–8.1), so they
 # replace a scraped upstream URL for the same platform. Admin edits keep
 # their own source label and are never touched.
-OWN_BUILD_SOURCE = "nks-hub/webdev-console-binaries"
+OWN_BUILD_SOURCE = OWN_BUILDS_REPO
 SUPERSEDED_BY_OWN_BUILDS = frozenset({"php.net"})
 
 # Apps whose upstream cannot be trusted to serve the file: ApacheLounge
@@ -316,6 +332,36 @@ MIRROR_ONLY_APPS = frozenset({"apache", "mysql"})
 MIRROR_URL_PREFIX = f"https://github.com/{OWN_BUILD_SOURCE}/releases/download/"
 # No real archive or binary we ship is this small; an HTML error page is ~2 KB.
 MIN_DOWNLOAD_BYTES = 100_000
+
+
+def _same_file(a: str, b: str) -> bool:
+    return a.rsplit("/", 1)[-1] == b.rsplit("/", 1)[-1]
+
+
+def _repoint(existing: Download, gd: GenDownload) -> None:
+    """Move a stored download to another URL together with its size and hash.
+
+    The client refuses a file whose hash does not match, so a hash is kept
+    only when the vendor just moved the same file elsewhere.
+    """
+    if gd.sha256 or not _same_file(existing.url, gd.url):
+        existing.sha256 = gd.sha256
+    existing.url = gd.url
+    existing.source = gd.source
+    existing.headers = gd.headers
+    existing.size_bytes = gd.size_bytes
+
+
+def _refresh_metadata(existing: Download, gd: GenDownload) -> bool:
+    """Follow the size and hash published for an unchanged URL."""
+    before = (existing.size_bytes, existing.sha256)
+    if gd.size_bytes is not None and gd.size_bytes != existing.size_bytes:
+        existing.size_bytes = gd.size_bytes
+        if before[0] is not None:
+            existing.sha256 = None  # the file was replaced
+    if gd.sha256:
+        existing.sha256 = gd.sha256
+    return (existing.size_bytes, existing.sha256) != before
 
 
 def apply_generated_releases(
@@ -354,6 +400,7 @@ def apply_generated_releases(
     if replace:
         db.execute(delete(Release).where(Release.app_id == app.id))
         db.commit()
+        db.expire(app, ["releases"])
 
     existing_by_version = {r.version: r for r in app.releases}
     # Map release → running set of (os, arch, archive_type) triples the
@@ -383,17 +430,22 @@ def apply_generated_releases(
     inserted = 0
     downloads_added = 0
     urls_healed = 0
-    sizes_refreshed = 0
+    metadata_refreshed = 0
     mirror_only = app.id in MIRROR_ONLY_APPS
     for gen in releases:
         rel = existing_by_version.get(gen.version)
         new_release = rel is None
+        if new_release and gen.channel == PRERELEASE:
+            continue
+        if not new_release and gen.channel and rel.channel != gen.channel:
+            rel.channel = gen.channel
+            metadata_refreshed += 1
         if new_release:
             rel = Release(
                 app_id=app.id,
                 version=gen.version,
                 major_minor=gen.major_minor or _major_minor(gen.version),
-                channel=gen.channel,
+                channel=gen.channel or "stable",
                 released_at=gen.released_at,
             )
             db.add(rel)
@@ -409,14 +461,8 @@ def apply_generated_releases(
                 # A mirrored asset can be re-published (fixed or broken), so
                 # its recorded size follows the release asset; _offerable_downloads
                 # hides it while the size is implausible.
-                if (
-                    existing is not None
-                    and existing.url == gd.url
-                    and gd.size_bytes is not None
-                    and existing.size_bytes != gd.size_bytes
-                ):
-                    existing.size_bytes = gd.size_bytes
-                    sizes_refreshed += 1
+                if existing is not None and existing.url == gd.url:
+                    metadata_refreshed += _refresh_metadata(existing, gd)
                 if heal_dead_urls and not new_release:
                     if (
                         existing is not None
@@ -440,10 +486,7 @@ def apply_generated_releases(
                             existing.url,
                             gd.url,
                         )
-                        existing.url = gd.url
-                        existing.source = gd.source
-                        existing.headers = gd.headers
-                        existing.size_bytes = gd.size_bytes
+                        _repoint(existing, gd)
                         urls_healed += 1
                     elif (
                         existing is not None
@@ -461,10 +504,7 @@ def apply_generated_releases(
                             existing.url,
                             gd.url,
                         )
-                        existing.url = gd.url
-                        existing.source = gd.source
-                        existing.headers = gd.headers
-                        existing.size_bytes = gd.size_bytes
+                        _repoint(existing, gd)
                         urls_healed += 1
                 continue
             seen.add(triple)
@@ -478,13 +518,14 @@ def apply_generated_releases(
                     source=gd.source,
                     headers=gd.headers,
                     size_bytes=gd.size_bytes,
+                    sha256=gd.sha256,
                 )
             )
             if not new_release:
                 downloads_added += 1
 
     db.commit()
-    if inserted or downloads_added or urls_healed or sizes_refreshed or replace:
+    if inserted or downloads_added or urls_healed or metadata_refreshed or replace:
         _invalidate_catalog_cache()
     return inserted
 
@@ -540,6 +581,8 @@ def seed_from_json(db: Session, data_dir: Path) -> int:
                             archive_type=d.get("archive_type", "zip"),
                             source=d.get("source", "seed"),
                             headers=d.get("headers"),
+                            sha256=d.get("sha_256"),
+                            size_bytes=d.get("size_bytes"),
                         )
                     )
             count += 1
