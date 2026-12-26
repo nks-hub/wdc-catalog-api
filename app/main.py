@@ -26,6 +26,7 @@ NKS_WDC_CATALOG_ALLOW_CORS   — "1" to enable permissive CORS
 from __future__ import annotations
 
 import logging
+import mimetypes
 import os
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -370,6 +371,9 @@ from .problems import install_problem_handlers  # noqa: E402
 
 install_problem_handlers(app)
 
+# Windows may map .js to text/plain in the registry, and with nosniff the
+# browser then refuses the script that asks before a delete.
+mimetypes.add_type("text/javascript", ".js")
 app.mount("/static", StaticFiles(directory=_APP_DIR / "static"), name="static")
 
 # Shared Jinja environment + base context live in ``app.templating``;

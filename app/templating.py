@@ -23,6 +23,7 @@ from . import __version__
 _APP_DIR = Path(__file__).parent
 
 templates = Jinja2Templates(directory=_APP_DIR / "templates")
+templates.env.globals["app_version"] = __version__
 
 
 # Tokenise a pretty-printed JSON string into span-wrapped HTML so audit

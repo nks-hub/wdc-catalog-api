@@ -4,8 +4,9 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>{% block title %}NKS WDC Catalog{% endblock %}</title>
-  <link rel="stylesheet" href="/static/admin.css">
-  <script src="/static/admin.js" defer></script>
+  <link rel="stylesheet" href="/static/admin.css?v={{ app_version }}">
+  <link rel="icon" href="/static/logo-icon.png">
+  <script src="/static/admin.js?v={{ app_version }}" defer></script>
 </head>
 <body class="app-shell{% if not username %} app-shell-guest{% endif %}">
   {# Mobile sidebar toggle — checkbox-hack so CSP stays strict.
