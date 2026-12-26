@@ -1,5 +1,53 @@
 # Changelog
 
+## v0.51.0 — 2026-12-26
+
+Review of the whole service. Read the first section before upgrading.
+
+**Behaviour changes**
+
+- `/metrics` answers only loopback and private-network clients unless
+  `NKS_WDC_METRICS_TOKEN` is set. It used to be public.
+- SSO sign-ins are linked to accounts by the exact e-mail address. They used
+  to match on the part before `@`, so an address at another domain could reach
+  a foreign account. Registration does not verify the address, so the first
+  SSO sign-in of an account created by registration resets its password,
+  tokens and two-factor setup.
+- `POST /auth/login` asks for `totp_code` when the account has two-factor
+  authentication enabled. Suspended and read-only accounts can no longer use
+  tokens issued earlier.
+- The "registration enabled" and "storage limit per user" settings are now
+  enforced. The default role can only be `user` or `readonly`.
+- The client address is read from `X-Forwarded-For` from the right, skipping
+  trusted proxies.
+
+**Catalog**
+
+- MariaDB release candidates are no longer offered as stable, and the
+  generator works again after `archive.mariadb.org` started to redirect.
+- The current patch of every supported PHP branch is always listed. Older
+  branches used to miss their newest security release.
+- Downloads carry `sha_256` and `size_bytes` wherever the vendor publishes
+  them, and both follow a replaced file.
+- The nightly refresh leaves a row in the scheduler history that names the
+  upstreams that failed.
+
+**Sync and backups**
+
+- `POST /api/v1/devices/{id}/heartbeat` updates `last_seen` without touching
+  the stored config.
+- Restoring a snapshot replaces the current config, not only the HEAD pointer,
+  and works for passphrase-encrypted snapshots.
+- Retention policies of single devices and the total size limit are applied.
+- Deleting a device or an account deletes its snapshots too.
+
+**Admin UI**
+
+- Actions on users follow the same rules as the JSON API and are audited with
+  the person who made them. Devices of every account can be managed.
+- Confirmation dialogs work again; the content security policy blocked them.
+- Signing out and changing the password end the affected sessions.
+
 ## v0.50.0 — 2026-04-18
 
 Critical admin nav fix + audit IP fidelity sweep.

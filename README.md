@@ -15,16 +15,16 @@
 - 🖥️ **HTML admin panel** - dashboard, user management (role + suspend + reset password), audit log + CSV export, invites (mint + redemption history), device browser, snapshot history with RFC 6902 diff, backup import / ZIP export, retention policy, global settings, revoked-token viewer
 - 👥 **RBAC with six roles** - owner → admin → operator → support → user → readonly; account-level login lockout after 5 failed attempts
 - 🔐 **Envelope-encrypted snapshots** - AES-256-GCM with optional Variant B (passphrase-derived KEK for zero-knowledge mode)
-- ⚙️ **URL auto-generators** - scrape upstream release listings (GitHub Releases API, php.net, nginx.org) with HEAD-probe verification before insertion
+- ⚙️ **URL auto-generators** - read upstream release listings every night, store the published SHA-256 of each file and report upstreams that failed
 - 🔄 **Config sync** - per-device JSON upload/download keyed by device ID, used to restore settings after a re-install
-- 📊 **Observability** - `/healthz` (liveness), `/readyz` (DB + S3 deps), `/metrics` (Prometheus; optionally bearer-authed); structured JSON logs via `python-json-logger` with `X-Request-ID` round-trip
+- 📊 **Observability** - `/healthz` (liveness), `/readyz` (DB + S3 deps), `/metrics` (Prometheus; local clients or a bearer token); structured JSON logs via `python-json-logger` with `X-Request-ID` round-trip
 - 📜 **OpenAPI 3.1** - generated spec at `/openapi.json`; drift checker (`scripts/check-catalog-drift.mjs`) validates `CatalogClient.cs` against the published contract
 - 🗄️ **SQLite by default** - Postgres via `DATABASE_URL`
 - 🐳 **Docker Compose** - builds the image from this repository and keeps state in a named volume
 
 ## Requirements
 
-- Python 3.11 or higher (tested on 3.11 and 3.12)
+- Python 3.11 or higher (tested on 3.11, 3.12 and 3.15)
 - SQLite 3.35+ (included with Python) or PostgreSQL 14+ for production
 - Docker 24+ (optional, for containerised deployment)
 
@@ -53,7 +53,7 @@ NKS_WDC_CATALOG_DEV=1 uvicorn app.main:app --host 127.0.0.1 --port 8765
 docker compose up -d
 ```
 
-Service listens on `http://localhost:8765`. Catalog data mounts from `./app/data/apps` so you can edit JSONs and `POST /api/v1/catalog/reload` without rebuilding.
+Service listens on `http://localhost:8765`. The JSON files in `app/data/apps` fill an empty database on the first start; after that the catalog is edited in the admin UI.
 
 ## Configuration
 
@@ -70,6 +70,9 @@ Service listens on `http://localhost:8765`. Catalog data mounts from `./app/data
 | `NKS_WDC_SESSION_SECRET` | _required in prod_ | `itsdangerous` signer key for admin UI session cookies |
 | `NKS_WDC_CATALOG_SECRET` | - | Legacy combined secret, fallback for both dedicated vars (deprecated) |
 | `NKS_WDC_CATALOG_ALLOW_CORS` | - | `1` emits permissive CORS headers |
+| `NKS_WDC_TRUSTED_PROXIES` | - | Comma-separated CIDRs of your reverse proxies. The client address is the last `X-Forwarded-For` entry that is not one of them. |
+| `NKS_WDC_METRICS_TOKEN` | - | Bearer token for `/metrics`. Without it only loopback and private-network clients get an answer, others get 404. |
+| `NKS_WDC_CATALOG_AUTOGEN_CRON` | `15 4 * * *` | When the nightly catalog refresh runs (UTC). `NKS_WDC_DISABLE_CATALOG_AUTOGEN=1` turns it off. |
 | `NKS_WDC_PLUGINS_GITHUB_TOKEN` | - | Optional GitHub token for the plugin catalog's releases request. Raises the GitHub API limit from 60 to 5000 requests per hour. Needs no scopes for a public repo. |
 
 The plugin catalog (`/api/v1/plugins/catalog`) keeps the last good GitHub response in memory and in `plugins-releases.json` in the state dir. When GitHub fails (rate limit, 5xx, network), it serves that copy with `"stale": true` and the time of the fetch in `generated_at`. If GitHub fails and no copy exists yet, the endpoints return `503` with `Retry-After` instead of an empty catalog.
@@ -103,13 +106,27 @@ GET  /api/v1/catalog/{app_name}
 GET  /api/v1/plugins/catalog
 ```
 
-### Config sync (public, runs behind reverse-proxy auth in prod)
+### Accounts
+
+```
+POST /api/v1/auth/register               403 when registration is switched off
+POST /api/v1/auth/login                  body: { email, password, totp_code? }
+GET  /api/v1/auth/me
+POST /api/v1/auth/logout
+```
+
+An account with two-factor authentication gets `401` with `Two-factor code required` until `totp_code` is sent. Suspended and read-only accounts get `403`, also with a token issued earlier.
+
+### Config sync and devices (bearer token)
 
 ```
 POST   /api/v1/sync/config              body: { device_id, payload }
 GET    /api/v1/sync/config/{device_id}
 GET    /api/v1/sync/config/{device_id}/exists
 DELETE /api/v1/sync/config/{device_id}
+GET    /api/v1/devices
+POST   /api/v1/devices/{device_id}/heartbeat   updates last_seen only
+POST   /api/v1/devices/{device_id}/push-config
 ```
 
 ### Admin UI (session cookie auth)
@@ -145,7 +162,7 @@ POST /admin/invites
 GET  /admin/invites/history              consumed nonces
 
 # Devices + snapshots
-GET  /admin/devices                      list scoped to caller's account
+GET  /admin/devices                      devices of every account
 GET  /admin/devices/{id}                 metadata + current payload
 POST /admin/devices/{id}/delete
 GET  /admin/devices/{id}/snapshots       browser w/ kind + label filter
@@ -177,9 +194,12 @@ POST /admin/account/password
 | php         | `windows.php.net/downloads/releases/` HTML listing  |
 | apache      | `nks-hub/webdev-console-binaries` releases (mirror only) |
 | nginx       | `nginx.org/en/download.html` HTML listing           |
-| mariadb     | `archive.mariadb.org/` open-directory listing + `nks-hub/webdev-console-binaries` macOS probe |
+| mariadb     | `downloads.mariadb.org` REST API (stable versions only), files from `archive.mariadb.org` |
 | mysql       | `nks-hub/webdev-console-binaries` releases (mirror only) |
 | postgresql  | `nks-hub/webdev-console-binaries` releases |
+| mkcert      | `github.com/FiloSottile/mkcert` releases            |
+| node        | `nodejs.org/dist/index.json`                        |
+| composer    | `github.com/composer/composer` releases, files from `getcomposer.org` |
 
 apache and mysql are served from the mirror only: ApacheLounge answers 200 with an HTML page for builds that rotated off disk and `dev.mysql.com` answers 403 to non-browser clients. The public catalog drops any download of these apps that is not a mirrored release asset, and any asset whose recorded size is below 100 KB.
 
@@ -188,7 +208,7 @@ apache and mysql are served from the mirror only: ApacheLounge answers 200 with 
 ### Tests
 
 ```bash
-pytest                    # 550+ tests, coverage 85%+
+pytest -n auto --dist loadfile  # 800+ tests
 pytest --cov=app          # with coverage report
 pytest --run-integration  # also run tests that need the live network
 ruff format app/ tests/   # format
@@ -202,7 +222,7 @@ CI runs `pytest + ruff + postgres compatibility` on every push.
 1. Set `NKS_WDC_CATALOG_ADMIN_PASS`, `NKS_WDC_JWT_SECRET`, `NKS_WDC_SESSION_SECRET` to independent 32+ byte random values
 2. Run behind a TLS-terminating reverse proxy (Caddy, Traefik, nginx)
 3. Mount `/state` as a persistent volume so SQLite DB + config snapshots survive container restarts
-4. Restrict `/api/v1/sync/config*` behind an API key or Cloudflare Access header unless you want every device on the internet to write to your store
+4. Set `NKS_WDC_TRUSTED_PROXIES` to the address of the proxy, otherwise rate limits and the audit log see one client
 5. Scrape `/metrics` into Prometheus; ingest JSON logs with correlation IDs via your log aggregator
 
 ## Contributing

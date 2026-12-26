@@ -144,8 +144,8 @@ snapshots, test a restore quarterly.
 ## Observability
 
 - JSON logs land on Docker stdout → scrape with Loki / Promtail / CloudWatch.
-- Prometheus scrape target: `http://127.0.0.1:8765/metrics` (exposed only on
-  loopback — expose externally only if behind proxy auth).
+- Prometheus scrape target: `http://127.0.0.1:8765/metrics` (answers only
+  loopback and private networks unless `NKS_WDC_METRICS_TOKEN` is set).
 - Request IDs: clients may send `X-Request-ID`; responses always carry one.
 - Key counters: `nks_wdc_http_requests_total`, `nks_wdc_snapshot_created_total`,
   `nks_wdc_retention_deleted_total`.

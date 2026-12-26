@@ -1,26 +1,18 @@
 [project]
 name = "nks-wdc-catalog-api"
-version = "0.50.0"
+version = "0.51.0"
 description = "NKS WebDev Console — cloud catalog + config sync FastAPI service"
 authors = [{ name = "NKS" }]
-license = { text = "Apache-2.0" }
+license = { text = "MIT" }
 requires-python = ">=3.11"
-dependencies = [
-    "fastapi>=0.168.3",
-    "starlette>=1.11.2",
-    "uvicorn[standard]>=0.32",
-    "pydantic>=2.9",
-    # Sentry stays optional — only initialised when SENTRY_DSN env is set.
-    # Pinning as core dep (not extras) so production Docker deploy gets
-    # crash reporting without a separate .[sentry] install step.
-    "sentry-sdk[fastapi,sqlalchemy]>=2.14,<3",
-]
+dynamic = ["dependencies"]
 
 [project.optional-dependencies]
 dev = [
     "httpx>=0.27",
     "pytest>=8.3",
     "pytest-asyncio>=0.24",
+    "pytest-xdist>=3.6",
 ]
 pg = [
     "psycopg[binary]>=3.2",
@@ -29,6 +21,9 @@ pg = [
 [build-system]
 requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
+
+[tool.setuptools.dynamic]
+dependencies = { file = ["requirements.txt"] }
 
 [tool.setuptools.packages.find]
 where = ["."]
