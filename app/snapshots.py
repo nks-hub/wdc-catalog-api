@@ -23,15 +23,16 @@ import os
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Optional
+from typing import Iterator, Optional, Sequence
 
 import zstandard as zstd
-from sqlalchemy import select
+from cryptography.exceptions import InvalidTag
+from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from . import crypto as _crypto
-from .db import AccountEncryptionKey, DeviceHead, DeviceSnapshot
+from .db import AccountEncryptionKey, DeviceHead, DeviceSnapshot, GlobalPolicy
 
 
 INLINE_THRESHOLD = int(os.environ.get("NKS_WDC_SNAP_INLINE_MAX", 64 * 1024))
@@ -40,6 +41,10 @@ BLOB_THRESHOLD = int(os.environ.get("NKS_WDC_SNAP_BLOB_MAX", 2 * 1024 * 1024))
 
 class PayloadTooLarge(ValueError):
     """Raised when a snapshot exceeds the in-DB blob ceiling."""
+
+
+class QuotaExceeded(PayloadTooLarge):
+    """The account would go over ``GlobalPolicy.max_bytes_per_user``."""
 
 
 @dataclass
@@ -65,68 +70,17 @@ JSON configs with only ~3 % worse compression ratio. Bump via env when
 storage cost dominates CPU.
 """
 
-_ZSTD_CMP = zstd.ZstdCompressor(level=ZSTD_LEVEL)
-_ZSTD_CMP_HIGH = zstd.ZstdCompressor(level=10)
-_ZSTD_DEC = zstd.ZstdDecompressor()
-"""Module-level compressors/decompressor — reused across requests.
 
-zstandard compressors are thread-safe for ``.compress()``/``.decompress()``
-calls, so a single instance avoids the allocation+teardown of a fresh C
-context on every snapshot.
-"""
-
-
-def _pack_from_raw(
-    raw: bytes,
-    checksum: str,
+def pack_payload(
     payload: dict,
     *,
-    account_id: Optional[int],
-) -> "PackedPayload":
-    """Skip the canonical-bytes + checksum work when the caller has
-    already computed them (dedup fast path does this)."""
-    if len(raw) <= INLINE_THRESHOLD:
-        return PackedPayload(
-            column="payload_json",
-            json_value=payload,
-            blob_value=None,
-            uri_value=None,
-            compression=None,
-            size_bytes=len(raw),
-            checksum=checksum,
-        )
-    compressed = _ZSTD_CMP.compress(raw)
-    if len(compressed) <= BLOB_THRESHOLD:
-        return PackedPayload(
-            column="payload_blob",
-            json_value=None,
-            blob_value=compressed,
-            uri_value=None,
-            compression="zstd",
-            size_bytes=len(compressed),
-            checksum=checksum,
-        )
-    from . import blob_store
-
-    if blob_store.is_configured():
-        uri = blob_store.upload(compressed, account_id=account_id)
-        return PackedPayload(
-            column="blob_uri",
-            json_value=None,
-            blob_value=None,
-            uri_value=uri,
-            compression="zstd",
-            size_bytes=len(compressed),
-            checksum=checksum,
-        )
-    raise PayloadTooLarge(
-        f"Snapshot {len(compressed)} bytes exceeds BLOB_THRESHOLD "
-        f"{BLOB_THRESHOLD}; configure NKS_WDC_BLOB_S3_* to enable external storage."
-    )
-
-
-def pack_payload(payload: dict, *, account_id: Optional[int] = None) -> PackedPayload:
-    raw = _canonical_bytes(payload)
+    account_id: Optional[int] = None,
+    raw: Optional[bytes] = None,
+) -> PackedPayload:
+    """Choose the storage lane for ``payload``. ``raw`` is its canonical JSON
+    when the caller has it already."""
+    if raw is None:
+        raw = _canonical_bytes(payload)
     checksum = hashlib.sha256(raw).hexdigest()
     if len(raw) <= INLINE_THRESHOLD:
         return PackedPayload(
@@ -138,7 +92,8 @@ def pack_payload(payload: dict, *, account_id: Optional[int] = None) -> PackedPa
             size_bytes=len(raw),
             checksum=checksum,
         )
-    compressed = _ZSTD_CMP.compress(raw)
+    # zstandard (de)compressor objects must not be shared between threads.
+    compressed = zstd.ZstdCompressor(level=ZSTD_LEVEL).compress(raw)
     if len(compressed) <= BLOB_THRESHOLD:
         return PackedPayload(
             column="payload_blob",
@@ -149,7 +104,6 @@ def pack_payload(payload: dict, *, account_id: Optional[int] = None) -> PackedPa
             size_bytes=len(compressed),
             checksum=checksum,
         )
-    # Overflow — upload to S3/MinIO if operator opted in.
     from . import blob_store
 
     if blob_store.is_configured():
@@ -196,7 +150,7 @@ def unpack_payload(
             passphrase=passphrase,
         )
     if snap.compression == "zstd":
-        raw = _ZSTD_DEC.decompress(raw)
+        raw = zstd.ZstdDecompressor().decompress(raw)
     return json.loads(raw)
 
 
@@ -307,8 +261,11 @@ def _unwrap(row: AccountEncryptionKey, *, passphrase: Optional[str] = None) -> b
             raise PermissionError(
                 "Snapshot was encrypted with a passphrase; supply X-WDC-Passphrase"
             )
-        kek = _crypto.derive_key_from_passphrase(passphrase, salt)
-        return _crypto.unwrap_dek_with_kek(wrapped, kek, row.account_id)
+        try:
+            kek = _crypto.derive_key_from_passphrase(passphrase, salt)
+            return _crypto.unwrap_dek_with_kek(wrapped, kek, row.account_id)
+        except (InvalidTag, ValueError) as exc:
+            raise PermissionError("Wrong snapshot passphrase") from exc
     return _crypto.unwrap_dek(wrapped, row.account_id, salt)
 
 
@@ -336,8 +293,6 @@ def _decrypt_with_kid(
     dek = _unwrap(row, passphrase=passphrase)
     # Try the new AAD (kid-pinned) first, fall back to the legacy shape
     # on InvalidTag so snapshots written before this change still decrypt.
-    from cryptography.exceptions import InvalidTag
-
     try:
         return _crypto.decrypt_payload(ciphertext, dek, aad=_aad_for(account_id, kid))
     except InvalidTag:
@@ -383,32 +338,15 @@ def create_snapshot(
     ):
         return head
 
-    # Skip the non-encrypted pack on the encrypted path — its output is
-    # overwritten below anyway, and for > INLINE_THRESHOLD payloads the
-    # discarded compression + S3 upload are expensive.
     encryption_kid: Optional[str] = None
-    will_encrypt = bool((encrypt or passphrase) and account_id is not None)
-    if will_encrypt:
-        packed = PackedPayload(
-            column="payload_blob",
-            json_value=None,
-            blob_value=b"",
-            uri_value=None,
-            compression=None,
-            size_bytes=0,
-            checksum=checksum,
-        )
-    else:
-        packed = _pack_from_raw(raw, checksum, payload, account_id=account_id)
-
-    if will_encrypt:
+    if (encrypt or passphrase) and account_id is not None:
         key_row = _active_key(db, account_id, passphrase=passphrase)
         encryption_kid = key_row.kid
-        # ``raw`` and ``checksum`` were computed above; reuse both.
-        compressed = _ZSTD_CMP_HIGH.compress(raw)
         dek = _unwrap(key_row, passphrase=passphrase)
         envelope = _crypto.encrypt_payload(
-            compressed, dek, aad=_aad_for(account_id, encryption_kid)
+            zstd.ZstdCompressor(level=10).compress(raw),
+            dek,
+            aad=_aad_for(account_id, encryption_kid),
         )
         packed = PackedPayload(
             column="payload_blob",
@@ -419,6 +357,9 @@ def create_snapshot(
             size_bytes=len(envelope),
             checksum=checksum,
         )
+    else:
+        packed = pack_payload(payload, account_id=account_id, raw=raw)
+    _check_quota(db, account_id, packed.size_bytes)
 
     snap = DeviceSnapshot(
         device_id=device_id,
@@ -444,6 +385,51 @@ def create_snapshot(
         SNAPSHOTS_CREATED.labels(kind=kind).inc()
     except Exception:
         pass  # metrics are optional — never fail a write because of them
+    return snap
+
+
+def _check_quota(db: Session, account_id: Optional[int], extra_bytes: int) -> None:
+    policy = db.get(GlobalPolicy, 1)
+    limit = policy.max_bytes_per_user if policy is not None else None
+    if limit is None or account_id is None:
+        return
+    used = db.scalar(
+        select(func.sum(DeviceSnapshot.size_bytes)).where(
+            DeviceSnapshot.account_id == account_id
+        )
+    )
+    if (used or 0) + extra_bytes > limit:
+        raise QuotaExceeded(
+            f"Snapshot storage limit reached: {used or 0} of {limit} bytes used"
+        )
+
+
+def copy_snapshot(
+    db: Session, source: DeviceSnapshot, *, kind: str, label: str
+) -> DeviceSnapshot:
+    """Duplicate a snapshot as stored, so an encrypted one stays encrypted.
+    Leaves HEAD alone."""
+    uri = source.blob_uri
+    if uri is not None:
+        from . import blob_store
+
+        uri = blob_store.upload(blob_store.download(uri), account_id=source.account_id)
+    snap = DeviceSnapshot(
+        device_id=source.device_id,
+        account_id=source.account_id,
+        label=label,
+        kind=kind,
+        size_bytes=source.size_bytes,
+        payload_json=source.payload_json,
+        payload_blob=source.payload_blob,
+        blob_uri=uri,
+        checksum=source.checksum,
+        compression=source.compression,
+        encryption_kid=source.encryption_kid,
+        parent_snapshot_id=source.id,
+    )
+    db.add(snap)
+    db.flush()
     return snap
 
 
@@ -476,12 +462,13 @@ def list_snapshots(
     db: Session,
     *,
     device_id: str,
-    account_id: int,
+    account_id: Optional[int],
     kind: Optional[str] = None,
     label_like: Optional[str] = None,
     offset: int = 0,
     limit: int = 50,
 ) -> tuple[list[DeviceSnapshot], int]:
+    """One page (at most 200 rows, newest first) and the total count."""
     stmt = select(DeviceSnapshot).where(
         DeviceSnapshot.device_id == device_id,
         DeviceSnapshot.account_id == account_id,
@@ -497,7 +484,7 @@ def list_snapshots(
     page_off = max(0, offset)
     rows = list(
         db.scalars(
-            stmt.order_by(DeviceSnapshot.created_at.desc())
+            stmt.order_by(DeviceSnapshot.created_at.desc(), DeviceSnapshot.id.desc())
             .offset(page_off)
             .limit(page_size)
         ).all()
@@ -513,17 +500,47 @@ def list_snapshots(
     return rows, total
 
 
+def iter_snapshots(
+    db: Session, *, device_id: str, account_id: Optional[int]
+) -> Iterator[DeviceSnapshot]:
+    """Every snapshot of a device, newest first, loaded page by page."""
+    offset = 0
+    while True:
+        rows, _ = list_snapshots(
+            db, device_id=device_id, account_id=account_id, offset=offset, limit=200
+        )
+        yield from rows
+        if len(rows) < 200:
+            return
+        offset += len(rows)
+
+
+def export_envelope(snap: DeviceSnapshot, payload: dict) -> dict:
+    """The file format accepted by the import endpoints."""
+    return {
+        "schema": "nks-wdc-snapshot-v1",
+        "id": snap.id,
+        "device_id": snap.device_id,
+        "created_at": snap.created_at.isoformat() if snap.created_at else None,
+        "label": snap.label,
+        "kind": snap.kind,
+        "checksum": snap.checksum,
+        "payload": payload,
+    }
+
+
 def diff(
     a: DeviceSnapshot,
     b: DeviceSnapshot,
     *,
     db: Optional[Session] = None,
+    passphrase: Optional[str] = None,
 ) -> list[dict]:
     """RFC 6902 JSON Patch going *from* ``a`` *to* ``b``."""
     import jsonpatch
 
-    payload_a = unpack_payload(a, db=db)
-    payload_b = unpack_payload(b, db=db)
+    payload_a = unpack_payload(a, db=db, passphrase=passphrase)
+    payload_b = unpack_payload(b, db=db, passphrase=passphrase)
     return list(jsonpatch.make_patch(payload_a, payload_b).patch)
 
 
@@ -534,116 +551,94 @@ def purge_auto_older_than(
     keep_last_n: int = 30,
     auto_expire_days: Optional[int] = None,
     keep_labeled: bool = True,
+    max_total_bytes: Optional[int] = None,
+    device_id: Optional[str] = None,
+    exclude_devices: Sequence[str] = (),
 ) -> int:
-    """Purge quota-exceeded or TTL-expired auto snapshots.
+    """Delete auto snapshots over the per-device count, past their age, or
+    over ``max_total_bytes``. The HEAD of a device is never deleted.
 
-    Implementation uses a window-function CTE so the "which rows rank past
-    ``keep_last_n`` within their device partition" decision happens
-    entirely in SQL. Previous implementation materialized every matching
-    snapshot into a Python dict keyed by device_id and iterated — fine
-    for a tenant with 50 devices × 30 rows; OOM on 1k devices × 30+ rows.
-
-    The CTE approach loads only the candidate ids + blob URIs (small
-    projection), so even a 500k-row account stays well under memory
-    budget. Postgres + SQLite 3.25+ both honour ROW_NUMBER() in CTEs.
+    Scope is the whole account minus ``exclude_devices``, or one ``device_id``.
+    All snapshots in scope count toward ``max_total_bytes``; only auto ones are
+    deleted to get below it, oldest first.
     """
-    from sqlalchemy import and_, delete as sql_delete, func, or_
+    from sqlalchemy import delete as sql_delete
 
-    cutoff_naive: Optional[datetime] = None
+    from . import blob_store
+
+    scope = [DeviceSnapshot.account_id == account_id]
+    if device_id is not None:
+        scope.append(DeviceSnapshot.device_id == device_id)
+    if exclude_devices:
+        scope.append(DeviceSnapshot.device_id.not_in(exclude_devices))
+    purgeable = [*scope, DeviceSnapshot.kind == "auto"]
+    if keep_labeled:
+        purgeable.append(DeviceSnapshot.label.is_(None))
+
+    newest_first = (DeviceSnapshot.created_at.desc(), DeviceSnapshot.id.desc())
+    rank = func.row_number().over(
+        partition_by=DeviceSnapshot.device_id, order_by=newest_first
+    )
+    heads = set(
+        db.scalars(
+            select(DeviceHead.current_snapshot_id)
+            .join(DeviceSnapshot, DeviceSnapshot.id == DeviceHead.current_snapshot_id)
+            .where(*scope)
+        )
+    )
+    candidates = [
+        row
+        for row in db.execute(
+            select(
+                DeviceSnapshot.id,
+                DeviceSnapshot.blob_uri,
+                DeviceSnapshot.created_at,
+                DeviceSnapshot.size_bytes,
+                rank.label("rank"),
+            )
+            .where(*purgeable)
+            .order_by(*newest_first)
+        )
+        if row.id not in heads
+    ]
+
+    cutoff = None
     if auto_expire_days is not None:
-        cutoff_naive = (
+        cutoff = (
             datetime.now(timezone.utc) - timedelta(days=auto_expire_days)
         ).replace(tzinfo=None)
-
-    # Build the ranked subquery once, then filter by (rn > keep_last_n
-    # OR created_at <= cutoff).
-    base_filters = [
-        DeviceSnapshot.account_id == account_id,
-        DeviceSnapshot.kind == "auto",
-    ]
-    if keep_labeled:
-        base_filters.append(DeviceSnapshot.label.is_(None))
-
-    rn = (
-        func.row_number()
-        .over(
-            partition_by=DeviceSnapshot.device_id,
-            order_by=DeviceSnapshot.created_at.desc(),
-        )
-        .label("rn")
-    )
-    ranked = (
-        select(
-            DeviceSnapshot.id.label("id"),
-            DeviceSnapshot.blob_uri.label("blob_uri"),
-            DeviceSnapshot.created_at.label("created_at"),
-            rn,
-        )
-        .where(*base_filters)
-        .subquery("ranked")
-    )
-
-    head_subq = (
-        select(DeviceHead.current_snapshot_id)
-        .join(DeviceSnapshot, DeviceSnapshot.device_id == DeviceHead.device_id)
-        .where(DeviceSnapshot.account_id == account_id)
-    ).subquery("heads")
-
-    reasons = [ranked.c.rn > keep_last_n]
-    if cutoff_naive is not None:
-        reasons.append(ranked.c.created_at <= cutoff_naive)
-
-    to_delete_stmt = select(ranked.c.id, ranked.c.blob_uri).where(
-        and_(
-            or_(*reasons),
-            ~ranked.c.id.in_(select(head_subq.c.current_snapshot_id)),
-        )
-    )
-    candidates = db.execute(to_delete_stmt).all()
-    if not candidates:
-        return 0
-
-    doomed_ids: list[int] = []
-    blob_uris: list[str] = []
+    doomed, kept = [], []
     for row in candidates:
-        doomed_ids.append(row.id)
-        if row.blob_uri:
-            blob_uris.append(row.blob_uri)
+        expired = cutoff is not None and row.created_at <= cutoff
+        (doomed if row.rank > keep_last_n or expired else kept).append(row)
 
-    if blob_uris:
-        from . import blob_store
+    if max_total_bytes is not None:
+        total = (
+            db.scalar(select(func.sum(DeviceSnapshot.size_bytes)).where(*scope)) or 0
+        ) - sum(row.size_bytes for row in doomed)
+        while kept and total > max_total_bytes:
+            oldest = kept.pop()
+            doomed.append(oldest)
+            total -= oldest.size_bytes
 
-        for uri in blob_uris:
-            try:
-                blob_store.delete(uri)
-            except Exception as exc:  # noqa: BLE001
-                import logging as _log
-
-                _log.getLogger(__name__).warning(
-                    "failed to delete blob %s: %s", uri, exc
-                )
-                try:
-                    from .observability import BLOB_ORPHAN_TOTAL
-
-                    BLOB_ORPHAN_TOTAL.inc()
-                except Exception:
-                    pass
-
-    # Chunk the DELETE to keep the IN(...) list bounded under SQLite's
-    # default 999-parameter ceiling.
-    deleted = 0
-    CHUNK = 500
-    for i in range(0, len(doomed_ids), CHUNK):
-        batch = doomed_ids[i : i + CHUNK]
-        res = db.execute(sql_delete(DeviceSnapshot).where(DeviceSnapshot.id.in_(batch)))
-        deleted += res.rowcount or 0
+    # SQLite allows 999 bound parameters per statement by default.
+    ids = [row.id for row in doomed]
+    for i in range(0, len(ids), 500):
+        db.execute(
+            sql_delete(DeviceSnapshot).where(DeviceSnapshot.id.in_(ids[i : i + 500]))
+        )
     db.flush()
-    return deleted
+    for row in doomed:
+        if row.blob_uri:
+            blob_store.delete_or_log(row.blob_uri)
+    return len(ids)
 
 
 __all__ = [
     "PackedPayload",
     "PayloadTooLarge",
+    "QuotaExceeded",
+    "copy_snapshot",
     "pack_payload",
     "unpack_payload",
     "create_snapshot",
@@ -652,5 +647,4 @@ __all__ = [
     "list_snapshots",
     "diff",
     "purge_auto_older_than",
-    "select",
 ]

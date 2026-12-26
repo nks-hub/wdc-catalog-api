@@ -5,7 +5,7 @@ GET    /api/v1/sync/snapshots/{id}         retrieve with decompressed payload
 POST   /api/v1/sync/snapshots/{id}/restore return payload in ConfigSyncEntry shape
 DELETE /api/v1/sync/snapshots/{id}         hard delete
 
-Rotation (keep=10 per device) is enforced by the push path in api_sync.py.
+Rows are written and rotated by ``device_store.replace_payload``.
 """
 
 from __future__ import annotations
@@ -21,13 +21,12 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .db import Account, SyncSnapshot, get_session
+from .device_store import create_sync_snapshot
 from .devices import get_current_account
 from .schemas import ConfigSyncEntry
 
 log = logging.getLogger(__name__)
 router = APIRouter(tags=["sync"])
-
-KEEP_PER_DEVICE = 10
 
 
 # ── Pydantic response shapes ───────────────────────────────────────────
@@ -73,51 +72,6 @@ def _meta(row: SyncSnapshot) -> SyncSnapshotMeta:
     )
 
 
-# ── Public helpers used by api_sync.py push path ───────────────────────
-
-
-def create_sync_snapshot(
-    db: Session,
-    *,
-    device_id: str,
-    account_id: int,
-    payload: dict,
-) -> SyncSnapshot:
-    """Compress payload, insert a SyncSnapshot row, rotate to keep=10."""
-    raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
-    compressed = gzip.compress(raw, compresslevel=6)
-    snap = SyncSnapshot(
-        device_id=device_id,
-        account_id=account_id,
-        size_bytes=len(compressed),
-        content_gzip=compressed,
-    )
-    db.add(snap)
-    db.flush()
-    _rotate(db, device_id=device_id, account_id=account_id)
-    return snap
-
-
-def _rotate(db: Session, *, device_id: str, account_id: int) -> None:
-    """Delete oldest rows beyond KEEP_PER_DEVICE for this device+account."""
-    stmt = (
-        select(SyncSnapshot.id)
-        .where(
-            SyncSnapshot.device_id == device_id,
-            SyncSnapshot.account_id == account_id,
-        )
-        .order_by(SyncSnapshot.created_at.desc())
-        .offset(KEEP_PER_DEVICE)
-    )
-    old_ids = list(db.scalars(stmt).all())
-    if old_ids:
-        for row_id in old_ids:
-            row = db.get(SyncSnapshot, row_id)
-            if row is not None:
-                db.delete(row)
-        db.flush()
-
-
 # ── Endpoints ──────────────────────────────────────────────────────────
 
 
@@ -134,7 +88,7 @@ def list_sync_snapshots(
         .limit(50)
     )
     if device_id is not None:
-        stmt = stmt.where(SyncSnapshot.device_id == device_id)
+        stmt = stmt.where(SyncSnapshot.device_id == device_id.strip().lower())
     rows = list(db.scalars(stmt).all())
     return SyncSnapshotListResponse(snapshots=[_meta(r) for r in rows])
 

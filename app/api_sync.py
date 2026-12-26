@@ -12,7 +12,6 @@ the 700+ lines of admin HTML it used to live next to.
 
 from __future__ import annotations
 
-import logging
 from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Response, status
@@ -21,33 +20,21 @@ from sqlalchemy.orm import Session
 
 from .db import Account, DeviceConfig, get_session
 from .device_ids import normalize_device_id
-from .devices import get_current_account, optional_account
+from .device_store import delete_device, record_version, replace_payload
+from .devices import get_current_account
 from .schemas import ConfigSyncEntry, ConfigSyncListResponse, ConfigSyncUploadRequest
 
 
-log = logging.getLogger(__name__)
 router = APIRouter(tags=["sync"])
 
 
 @router.post("/api/v1/sync/config", response_model=ConfigSyncEntry)
 def api_upsert_config(
     body: ConfigSyncUploadRequest,
-    account: Account | None = Depends(optional_account),
+    account: Account = Depends(get_current_account),
     db: Session = Depends(get_session),
 ) -> ConfigSyncEntry:
     device_id = normalize_device_id(body.device_id)
-
-    # Writes require authentication. Anonymous upsert let an attacker
-    # squat any device_id (pre-register a row with ``user_id IS NULL``)
-    # so a later legitimate push from that device would be treated as a
-    # "first auth push" and auto-linked to whoever's token happened to
-    # hit the endpoint. Requiring auth for every write closes the vector
-    # and matches the pattern every other mutation on this service uses.
-    if account is None:
-        raise HTTPException(
-            status.HTTP_401_UNAUTHORIZED,
-            "Authentication required to push device config",
-        )
 
     row = db.get(DeviceConfig, device_id)
     # Cross-account overwrite of a linked device remains a separate 403
@@ -58,73 +45,47 @@ def api_upsert_config(
             status.HTTP_403_FORBIDDEN, "Device is linked to another account"
         )
 
-    # Snapshot the PREVIOUS payload before overwriting so the client can
-    # roll back. Skipped on first push (no prior content).
-    if row is not None and row.payload:
-        from .api_sync_snapshots import create_sync_snapshot as _snap_prev
-
-        try:
-            _snap_prev(
-                db,
-                device_id=device_id,
-                account_id=account.id,
-                payload=row.payload,
-            )
-        except Exception as exc:  # noqa: BLE001
-            log.warning("sync snapshot skipped for device=%s: %s", device_id, exc)
-
+    now = datetime.now(timezone.utc)
     if row is None:
-        row = DeviceConfig(device_id=device_id, payload=body.payload)
+        row = DeviceConfig(
+            device_id=device_id, payload=body.payload, user_id=account.id
+        )
         db.add(row)
     else:
-        row.payload = body.payload
-        row.updated_at = datetime.now(timezone.utc)
-
-    # Auto-link device to account on first authenticated push.
-    if row.user_id is None:
-        row.user_id = account.id
-    row.last_seen_at = datetime.now(timezone.utc)
-
-    # Extract device metadata from payload if present so the device
-    # list can show name/OS/arch/sites without opening the JSON blob.
-    p = body.payload or {}
-    if isinstance(p.get("settings"), dict):
-        settings = p["settings"]
-        if "sync.deviceName" in settings:
-            row.name = settings["sync.deviceName"]
-    if isinstance(p.get("sites"), list):
-        row.site_count = len(p["sites"])
-    if isinstance(p.get("system"), dict):
-        sys_info = p["system"]
-        if isinstance(sys_info.get("os"), dict):
-            row.os = sys_info["os"].get("tag")
-            row.arch = sys_info["os"].get("arch")
-
+        if row.user_id is None:
+            # A leftover of a deleted account: its config is not the caller's.
+            row.payload = {}
+            row.user_id = account.id
+        replace_payload(db, row, body.payload)
+    row.last_seen_at = now
+    _copy_metadata(row, body.payload or {})
     db.flush()
-
-    # Bridge legacy sync into the versioned snapshot store — every
-    # authenticated push becomes an auto snapshot + HEAD move.
-    from . import snapshots as _snap
-
-    try:
-        _snap.create_snapshot(
-            db,
-            device_id=device_id,
-            account_id=account.id,
-            payload=body.payload or {},
-            kind="auto",
-            created_by_ip=None,
-        )
-    except _snap.PayloadTooLarge as exc:
-        # Legacy clients pre-date the snapshot size ceiling. Skip the
-        # versioned write but log so operators spot the oversize cohort.
-        log.warning("sync bridge skipped snapshot for device=%s: %s", device_id, exc)
+    record_version(db, row)
 
     return ConfigSyncEntry(
         device_id=row.device_id,
         updated_at=row.updated_at.isoformat() if row.updated_at else "",
         payload=row.payload,
     )
+
+
+def _copy_metadata(row: DeviceConfig, payload: dict) -> None:
+    """Fill the columns shown in device lists from the pushed config. Clients
+    choose the config shape, so values of another type are ignored."""
+
+    def _text(value: object, limit: int) -> str | None:
+        return value[:limit] if isinstance(value, str) else None
+
+    settings = payload.get("settings")
+    if isinstance(settings, dict) and "sync.deviceName" in settings:
+        row.name = _text(settings["sync.deviceName"], 128)
+    sites = payload.get("sites")
+    if isinstance(sites, list):
+        row.site_count = len(sites)
+    system = payload.get("system")
+    if isinstance(system, dict) and isinstance(system.get("os"), dict):
+        row.os = _text(system["os"].get("tag"), 16)
+        row.arch = _text(system["os"].get("arch"), 16)
 
 
 def _require_owned_row(
@@ -222,7 +183,7 @@ def api_delete_config(
     row = _require_owned_row(device_id, account, db, not_found_ok=True)
     if row is None:
         return JSONResponse({"ok": True, "removed": False})
-    db.delete(row)
+    delete_device(db, row)
     return JSONResponse({"ok": True, "removed": True})
 
 

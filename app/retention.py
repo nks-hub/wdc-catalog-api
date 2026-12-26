@@ -3,9 +3,10 @@
 Runs inside the FastAPI process via APScheduler ``BackgroundScheduler``
 started at ``lifespan`` startup. Retention policy resolution per account:
 
-    1. SnapshotRetentionPolicy where account_id=X and device_id=None.
-    2. GlobalPolicy singleton defaults.
-    3. Hardcoded fallback (30 auto snapshots, keep labeled forever).
+    1. SnapshotRetentionPolicy of the device.
+    2. SnapshotRetentionPolicy of the account (device_id=None).
+    3. GlobalPolicy singleton defaults.
+    4. Hardcoded fallback (30 auto snapshots, keep labeled forever).
 
 The runner is idempotent and may also be invoked manually via the
 ``/api/v1/admin/retention/run-now`` endpoint.
@@ -47,6 +48,7 @@ class ResolvedPolicy:
     keep_last_n_auto: int
     auto_expire_days: Optional[int]
     keep_labeled_forever: bool
+    max_total_bytes: Optional[int] = None
 
 
 DEFAULT_POLICY = ResolvedPolicy(
@@ -54,6 +56,15 @@ DEFAULT_POLICY = ResolvedPolicy(
     auto_expire_days=None,
     keep_labeled_forever=True,
 )
+
+
+def _from_row(row: SnapshotRetentionPolicy) -> ResolvedPolicy:
+    return ResolvedPolicy(
+        keep_last_n_auto=row.keep_last_n_auto,
+        auto_expire_days=row.auto_expire_days,
+        keep_labeled_forever=row.keep_labeled_forever,
+        max_total_bytes=row.max_total_bytes,
+    )
 
 
 def _resolve_policy(db: Session, account_id: int) -> ResolvedPolicy:
@@ -64,11 +75,7 @@ def _resolve_policy(db: Session, account_id: int) -> ResolvedPolicy:
         )
     )
     if row is not None:
-        return ResolvedPolicy(
-            keep_last_n_auto=row.keep_last_n_auto,
-            auto_expire_days=row.auto_expire_days,
-            keep_labeled_forever=row.keep_labeled_forever,
-        )
+        return _from_row(row)
     global_row = db.get(GlobalPolicy, 1)
     if global_row is not None:
         return ResolvedPolicy(
@@ -119,14 +126,29 @@ def _do_retention(session: Session) -> dict:
     deleted_total = 0
     account_ids = [a.id for a in session.scalars(select(Account)).all()]
     for acc_id in account_ids:
-        policy = _resolve_policy(session, acc_id)
-        deleted_total += purge_auto_older_than(
-            session,
-            account_id=acc_id,
-            keep_last_n=policy.keep_last_n_auto,
-            auto_expire_days=policy.auto_expire_days,
-            keep_labeled=policy.keep_labeled_forever,
+        overrides = {
+            row.device_id: _from_row(row)
+            for row in session.scalars(
+                select(SnapshotRetentionPolicy).where(
+                    SnapshotRetentionPolicy.account_id == acc_id,
+                    SnapshotRetentionPolicy.device_id.is_not(None),
+                )
+            )
+        }
+        scopes = [(policy, {"device_id": dev}) for dev, policy in overrides.items()]
+        scopes.append(
+            (_resolve_policy(session, acc_id), {"exclude_devices": list(overrides)})
         )
+        for policy, scope in scopes:
+            deleted_total += purge_auto_older_than(
+                session,
+                account_id=acc_id,
+                keep_last_n=policy.keep_last_n_auto,
+                auto_expire_days=policy.auto_expire_days,
+                keep_labeled=policy.keep_labeled_forever,
+                max_total_bytes=policy.max_total_bytes,
+                **scope,
+            )
 
     now = datetime.now(timezone.utc).replace(tzinfo=None)
     idempotency_purged = _batched_delete(

@@ -8,17 +8,23 @@ a JWT for the account that owns the device. The snapshot service in
 from __future__ import annotations
 
 import json
-from typing import Optional
+import logging
+from contextlib import contextmanager
+from typing import Iterator, Optional
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from fastapi.responses import Response
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from . import audit, idempotency, snapshots
+from . import audit, blob_store, idempotency, snapshots
+from .crypto import MasterKeyMissing
 from .db import Account, DeviceConfig, DeviceSnapshot, get_session
+from .device_store import restore_snapshot
 from .devices import get_current_account
 from .ratelimit import client_ip
+
+log = logging.getLogger(__name__)
 
 router = APIRouter(
     prefix="/api/v1/devices/{device_id}/backups",
@@ -109,6 +115,43 @@ def _owned_device(device_id: str, account: Account, db: Session) -> DeviceConfig
     return dev
 
 
+def _owned_snapshot(
+    device_id: str,
+    snapshot_id: int,
+    account: Account,
+    db: Session,
+    missing: str = "Snapshot not found",
+) -> DeviceSnapshot:
+    device = _owned_device(device_id, account, db)
+    snap = db.get(DeviceSnapshot, snapshot_id)
+    if (
+        snap is None
+        or snap.device_id != device.device_id
+        or snap.account_id != account.id
+    ):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, missing)
+    return snap
+
+
+@contextmanager
+def _storage_errors() -> Iterator[None]:
+    """Translate what the snapshot service raises into HTTP errors."""
+    try:
+        yield
+    except snapshots.PayloadTooLarge as exc:
+        raise HTTPException(status.HTTP_413_CONTENT_TOO_LARGE, str(exc))
+    except PermissionError as exc:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, str(exc))
+    except MasterKeyMissing:
+        log.exception("snapshot encryption is not configured")
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            "Snapshot encryption is not configured on this server",
+        )
+    except ValueError as exc:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc))
+
+
 def _row(snap: DeviceSnapshot) -> SnapshotMeta:
     return SnapshotMeta(
         id=snap.id,
@@ -169,7 +212,7 @@ def create_backup(
 
     dev = _owned_device(device_id, account, db)
     payload = body.payload if body.payload is not None else (dev.payload or {})
-    try:
+    with _storage_errors():
         snap = snapshots.create_snapshot(
             db,
             device_id=device_id.lower(),
@@ -181,10 +224,6 @@ def create_backup(
             encrypt=body.encrypt,
             passphrase=x_wdc_passphrase,
         )
-    except snapshots.PayloadTooLarge as exc:
-        raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, str(exc))
-    except ValueError as exc:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc))
     audit.emit(
         db,
         actor=account,
@@ -211,18 +250,13 @@ def diff_backups(
     to_id: int = Query(..., alias="to"),
     account: Account = Depends(get_current_account),
     db: Session = Depends(get_session),
+    x_wdc_passphrase: Optional[str] = Header(default=None, alias="X-WDC-Passphrase"),
 ) -> DiffResponse:
-    _owned_device(device_id, account, db)
-    a = db.get(DeviceSnapshot, from_id)
-    b = db.get(DeviceSnapshot, to_id)
-    for snap in (a, b):
-        if (
-            snap is None
-            or snap.device_id != device_id.lower()
-            or snap.account_id != account.id
-        ):
-            raise HTTPException(status.HTTP_404_NOT_FOUND, "Snapshot not found")
-    return DiffResponse(from_id=from_id, to_id=to_id, patch=snapshots.diff(a, b, db=db))
+    a = _owned_snapshot(device_id, from_id, account, db)
+    b = _owned_snapshot(device_id, to_id, account, db)
+    with _storage_errors():
+        patch = snapshots.diff(a, b, db=db, passphrase=x_wdc_passphrase)
+    return DiffResponse(from_id=from_id, to_id=to_id, patch=patch)
 
 
 @router.get("/{snapshot_id}", response_model=SnapshotDetail)
@@ -233,18 +267,9 @@ def get_backup(
     db: Session = Depends(get_session),
     x_wdc_passphrase: Optional[str] = Header(default=None, alias="X-WDC-Passphrase"),
 ) -> SnapshotDetail:
-    _owned_device(device_id, account, db)
-    snap = db.get(DeviceSnapshot, snapshot_id)
-    if (
-        snap is None
-        or snap.device_id != device_id.lower()
-        or snap.account_id != account.id
-    ):
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Snapshot not found")
-    try:
+    snap = _owned_snapshot(device_id, snapshot_id, account, db)
+    with _storage_errors():
         payload = snapshots.unpack_payload(snap, db=db, passphrase=x_wdc_passphrase)
-    except PermissionError as exc:
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, str(exc))
     return SnapshotDetail(**_row(snap).model_dump(), payload=payload)
 
 
@@ -256,31 +281,10 @@ def download_backup(
     db: Session = Depends(get_session),
     x_wdc_passphrase: Optional[str] = Header(default=None, alias="X-WDC-Passphrase"),
 ) -> Response:
-    _owned_device(device_id, account, db)
-    snap = db.get(DeviceSnapshot, snapshot_id)
-    if (
-        snap is None
-        or snap.device_id != device_id.lower()
-        or snap.account_id != account.id
-    ):
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Snapshot not found")
-    try:
+    snap = _owned_snapshot(device_id, snapshot_id, account, db)
+    with _storage_errors():
         payload = snapshots.unpack_payload(snap, db=db, passphrase=x_wdc_passphrase)
-    except PermissionError as exc:
-        # Passphrase-encrypted snapshots without a valid header must
-        # surface as 401, not 500 — the caller needs to know they must
-        # re-issue with the header set.
-        raise HTTPException(status.HTTP_401_UNAUTHORIZED, str(exc))
-    envelope = {
-        "schema": "nks-wdc-snapshot-v1",
-        "id": snap.id,
-        "device_id": snap.device_id,
-        "created_at": snap.created_at.isoformat() if snap.created_at else None,
-        "label": snap.label,
-        "kind": snap.kind,
-        "checksum": snap.checksum,
-        "payload": payload,
-    }
+    envelope = snapshots.export_envelope(snap, payload)
     body = json.dumps(envelope, indent=2).encode("utf-8")
     return Response(
         content=body,
@@ -301,14 +305,7 @@ def delete_backup(
     account: Account = Depends(get_current_account),
     db: Session = Depends(get_session),
 ) -> None:
-    _owned_device(device_id, account, db)
-    snap = db.get(DeviceSnapshot, snapshot_id)
-    if (
-        snap is None
-        or snap.device_id != device_id.lower()
-        or snap.account_id != account.id
-    ):
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Snapshot not found")
+    snap = _owned_snapshot(device_id, snapshot_id, account, db)
     head = snapshots.get_head(db, device_id.lower())
     if head is not None and head.id == snap.id:
         raise HTTPException(
@@ -324,7 +321,11 @@ def delete_backup(
         resource_id=snap.id,
         detail={"device_id": device_id, "kind": snap.kind, "label": snap.label},
     )
+    uri = snap.blob_uri
     db.delete(snap)
+    db.flush()
+    if uri:
+        blob_store.delete_or_log(uri)
 
 
 @router.post("/import", status_code=status.HTTP_201_CREATED)
@@ -348,7 +349,7 @@ def import_backup(
         if body.original_id is not None
         else "imported-snapshot"
     )
-    try:
+    with _storage_errors():
         snap = snapshots.create_snapshot(
             db,
             device_id=device_id.lower(),
@@ -358,8 +359,6 @@ def import_backup(
             label=label,
             created_by_ip=client_ip(request),
         )
-    except snapshots.PayloadTooLarge as exc:
-        raise HTTPException(status.HTTP_413_REQUEST_ENTITY_TOO_LARGE, str(exc))
     audit.emit(
         db,
         actor=account,
@@ -391,34 +390,24 @@ def restore_backup(
     request: Request,
     account: Account = Depends(get_current_account),
     db: Session = Depends(get_session),
+    x_wdc_passphrase: Optional[str] = Header(default=None, alias="X-WDC-Passphrase"),
 ) -> Response:
-    """Move HEAD to a prior snapshot. Emits a ``pre_restore`` snapshot
-    of the current HEAD first so restore is reversible. Honours
-    ``Idempotency-Key`` so a retried restore doesn't double-stack
-    ``pre_restore`` rows."""
+    """Make an older snapshot the current config and HEAD. The previous HEAD is
+    copied as ``pre_restore`` first, so a restore can be undone. A snapshot
+    encrypted with a passphrase needs ``X-WDC-Passphrase``. Honours
+    ``Idempotency-Key``."""
     cached = idempotency.replay_if_present(db, request, account, body=body)
     if cached is not None:
         return cached
 
-    _owned_device(device_id, account, db)
-    target = db.get(DeviceSnapshot, body.snapshot_id)
-    if (
-        target is None
-        or target.device_id != device_id.lower()
-        or target.account_id != account.id
-    ):
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Target snapshot not found")
-    current = snapshots.get_head(db, device_id.lower())
-    if current is not None and current.id != target.id:
-        snapshots.create_snapshot(
-            db,
-            device_id=device_id.lower(),
-            account_id=account.id,
-            payload=snapshots.unpack_payload(current, db=db),
-            kind="pre_restore",
-            label=f"pre-restore-to-#{target.id}",
+    device = _owned_device(device_id, account, db)
+    target = _owned_snapshot(
+        device_id, body.snapshot_id, account, db, "Target snapshot not found"
+    )
+    with _storage_errors():
+        previous_head = restore_snapshot(
+            db, device, target, updated_by="restore", passphrase=x_wdc_passphrase
         )
-    snapshots.set_head(db, device_id.lower(), target.id, updated_by="restore")
     audit.emit(
         db,
         actor=account,
@@ -426,7 +415,7 @@ def restore_backup(
         request=request,
         resource_type="snapshot",
         resource_id=target.id,
-        detail={"device_id": device_id, "from_head": current.id if current else None},
+        detail={"device_id": device_id, "from_head": previous_head},
     )
     return idempotency.wrap_json(
         db,

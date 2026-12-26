@@ -156,6 +156,18 @@ def delete(uri: str) -> None:
     log.info("deleted blob %s/%s", bucket, key)
 
 
+def delete_or_log(uri: str) -> None:
+    """``delete`` for cleanup paths: the row is gone either way, so a storage
+    failure is logged and counted instead of raised."""
+    from .observability import BLOB_ORPHAN_TOTAL
+
+    try:
+        delete(uri)
+    except Exception as exc:  # noqa: BLE001 - boto3 raises per-service classes
+        log.warning("failed to delete blob %s: %s", uri, exc)
+        BLOB_ORPHAN_TOTAL.inc()
+
+
 __all__ = [
     "BlobBackendNotConfigured",
     "BlobBackendConfig",
@@ -163,4 +175,5 @@ __all__ = [
     "upload",
     "download",
     "delete",
+    "delete_or_log",
 ]
