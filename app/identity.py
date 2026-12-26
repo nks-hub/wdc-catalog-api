@@ -14,11 +14,19 @@ import re
 import secrets
 from datetime import datetime, timezone
 
-from sqlalchemy import select, update
+from sqlalchemy import delete, select, update
 from sqlalchemy.orm import Session
 
-from .auth import hash_password
-from .db import Account, AdminSession, AuditEvent, PersonalAccessToken, User
+from .auth import hash_password, verify_password
+from .db import (
+    Account,
+    AdminSession,
+    AuditEvent,
+    DeviceConfig,
+    PersonalAccessToken,
+    User,
+)
+from .device_store import delete_device
 from .roles import Role
 
 PLACEHOLDER_DOMAIN = "admin.local"
@@ -65,6 +73,33 @@ def ensure_paired_account(db: Session, username: str) -> Account:
     db.add(account)
     db.flush()
     return account
+
+
+def delete_account(db: Session, account: Account) -> None:
+    """Delete an account with its devices and admin login. Without this the
+    devices would stay unowned and open to whoever pushes their id next."""
+    for device in db.scalars(
+        select(DeviceConfig).where(DeviceConfig.user_id == account.id)
+    ):
+        delete_device(db, device)
+    # users.account_id has no foreign key in databases upgraded by ALTER TABLE.
+    db.execute(delete(User).where(User.account_id == account.id))
+    db.delete(account)
+    db.flush()
+
+
+def replace_known_placeholder_passwords(db: Session) -> int:
+    """Placeholder accounts used to be created with a password that is in the
+    public source code. Returns the number of accounts changed."""
+    changed = 0
+    placeholders = select(Account).where(
+        Account.email.endswith(f"@{PLACEHOLDER_DOMAIN}")
+    )
+    for account in db.scalars(placeholders):
+        if verify_password("unused-session-only", account.password_hash):
+            account.password_hash = hash_password(secrets.token_urlsafe(32))
+            changed += 1
+    return changed
 
 
 def revoke_admin_sessions(db: Session, account: Account) -> None:

@@ -70,6 +70,51 @@ class AcceptInviteResponse(BaseModel):
     role: str
 
 
+def mint_invite(
+    db: Session,
+    request: Request,
+    caller: Account,
+    *,
+    email: str,
+    role: Role,
+    ttl_hours: int,
+) -> CreateInviteResponse:
+    """Sign and audit an invite. Only ``owner`` may invite another owner."""
+    email = email.strip().lower()
+    if "@" not in email or len(email) < 5:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid email")
+    if role == Role.owner and Role(caller.role) != Role.owner:
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN, "Only owners can invite a new owner"
+        )
+    if db.scalar(select(Account).where(Account.email == email)):
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "An account with that email already exists"
+        )
+    expires = datetime.now(timezone.utc) + timedelta(hours=ttl_hours)
+    token = _serializer().dumps(
+        {
+            "email": email,
+            "role": role.value,
+            "nonce": uuid.uuid4().hex,
+            # The signer only knows the 168 h maximum, not the chosen TTL.
+            "exp": int(expires.timestamp()),
+        }
+    )
+    audit.emit(
+        db,
+        actor=caller,
+        action="invite.created",
+        request=request,
+        resource_type="invite",
+        resource_id=email,
+        detail={"role": role.value, "expires_at": expires.isoformat()},
+    )
+    return CreateInviteResponse(
+        token=token, email=email, role=role.value, expires_at=expires.isoformat()
+    )
+
+
 # ── Admin endpoints ─────────────────────────────────────────────────────
 
 
@@ -89,50 +134,14 @@ def create_invite(
     if cached is not None:
         return cached
 
-    email = body.email.strip().lower()
-    if not email or "@" not in email or len(email) < 5:
-        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Invalid email")
-    if body.role == Role.owner and Role(caller.role) != Role.owner:
-        raise HTTPException(
-            status.HTTP_403_FORBIDDEN, "Only owners can invite a new owner"
-        )
-    if db.scalar(select(Account).where(Account.email == email)):
-        raise HTTPException(
-            status.HTTP_409_CONFLICT, "An account with that email already exists"
-        )
-
-    expires = datetime.now(timezone.utc) + timedelta(hours=body.ttl_hours)
-    payload = {
-        "email": email,
-        "role": body.role.value,
-        "nonce": uuid.uuid4().hex,
-        # Embed exp explicitly so the accept handler enforces the
-        # admin-chosen TTL. itsdangerous' max_age alone would clamp
-        # every invite to the module default.
-        "exp": int(expires.timestamp()),
-    }
-    token = _serializer().dumps(payload)
-
-    audit.emit(
-        db,
-        actor=caller,
-        action="invite.created",
-        request=request,
-        resource_type="invite",
-        resource_id=email,
-        detail={"role": body.role.value, "expires_at": expires.isoformat()},
+    invite = mint_invite(
+        db, request, caller, email=body.email, role=body.role, ttl_hours=body.ttl_hours
     )
-
     return idempotency.wrap_json(
         db,
         request,
         caller,
-        CreateInviteResponse(
-            token=token,
-            email=email,
-            role=body.role.value,
-            expires_at=expires.isoformat(),
-        ).model_dump(),
+        invite.model_dump(),
         status_code=status.HTTP_200_OK,
         request_body=body,
     )

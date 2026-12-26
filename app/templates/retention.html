@@ -47,7 +47,7 @@
     <div>
       <h2>Manual run</h2>
       <p class="muted">Run the retention sweep now — useful after importing many snapshots.</p>
-      <form method="post" action="/admin/retention/run-now" onsubmit="return confirm('Run retention sweep now?');">
+      <form method="post" action="/admin/retention/run-now" data-confirm="Run retention sweep now?">
         <input type="hidden" name="_csrf" value="{{ csrf_token }}">
         <button class="btn btn-warn">Run retention now</button>
       </form>
@@ -79,7 +79,7 @@
         <td>{{ p.auto_expire_days or '—' }}</td>
         <td>{{ 'yes' if p.keep_labeled_forever else 'no' }}</td>
         <td class="actions">
-          <form method="post" action="/admin/retention/device/{{ p.device_id }}/delete" class="inline" onsubmit="return confirm('Remove override and fall back to account default?');">
+          <form method="post" action="/admin/retention/device/{{ p.device_id }}/delete" class="inline" data-confirm="Remove override and fall back to account default?">
             <input type="hidden" name="_csrf" value="{{ csrf_token }}">
             <button class="btn btn-sm btn-warn">remove</button>
           </form>

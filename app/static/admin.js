@@ -193,6 +193,16 @@
     window.addEventListener("beforeunload", closeStream);
   }
 
+  // The CSP blocks inline handlers, so confirmations are declared as
+  // data-confirm on the form or on its submit button.
+  document.addEventListener("submit", function (event) {
+    var button = event.submitter;
+    var message =
+      (button && button.getAttribute("data-confirm")) ||
+      event.target.getAttribute("data-confirm");
+    if (message && !window.confirm(message)) event.preventDefault();
+  });
+
   if (document.readyState === "loading") {
     document.addEventListener("DOMContentLoaded", function () {
       wireCopyButtons(document);

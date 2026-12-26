@@ -23,6 +23,9 @@ import struct
 import time
 from urllib.parse import quote
 
+from .auth import verify_password
+from .db import Account
+
 TOTP_STEP = 30  # seconds per window (RFC 6238 §5.2)
 TOTP_DIGITS = 6  # what every major authenticator renders
 TOTP_DRIFT = 1  # accept previous + next window too (clock skew tolerance)
@@ -138,12 +141,27 @@ def normalize_recovery_code(raw: str) -> str:
     return raw.strip().lower().replace(" ", "").replace("-", "")
 
 
+def verify_second_factor(account: Account, code: str) -> str | None:
+    """Check an authenticator or recovery code. Returns ``"totp"``,
+    ``"recovery"`` (the code is used up), or None when it does not match."""
+    compact = normalize_recovery_code(code)
+    if compact.isdigit() and len(compact) == TOTP_DIGITS:
+        return "totp" if verify(account.totp_secret or "", compact) else None
+    hashes = (account.totp_recovery_hashes or "").split()
+    for stored in hashes:
+        if verify_password(compact, stored):
+            account.totp_recovery_hashes = "\n".join(h for h in hashes if h != stored)
+            return "recovery"
+    return None
+
+
 __all__ = [
     "new_secret",
     "verify",
     "otpauth_uri",
     "generate_recovery_codes",
     "normalize_recovery_code",
+    "verify_second_factor",
     "now_counter",
     "TOTP_STEP",
     "TOTP_DIGITS",

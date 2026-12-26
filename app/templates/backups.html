@@ -36,7 +36,7 @@
     </p>
 
     <form method="post" action="/admin/ops/backups/prune-now" class="inline"
-          onsubmit="return confirm('Prune now? Oldest files beyond retention={{ retention_count }} will be removed.');"
+          data-confirm="Prune now? Oldest files beyond retention={{ retention_count }} will be removed."
           style="margin-bottom: var(--space-3);">
       <input type="hidden" name="_csrf" value="{{ csrf_token }}">
       <button class="btn btn-warn">Prune now</button>
@@ -54,7 +54,7 @@
           <td class="nowrap">{{ f.mtime[:19] }}</td>
           <td class="actions">
             <form method="post" action="/admin/ops/backups/delete" class="inline"
-                  onsubmit="return confirm('Delete {{ f.name }} permanently?');">
+                  data-confirm="Delete {{ f.name }} permanently?">
               <input type="hidden" name="_csrf" value="{{ csrf_token }}">
               <input type="hidden" name="filename" value="{{ f.name }}">
               <button class="btn btn-sm btn-warn">delete</button>

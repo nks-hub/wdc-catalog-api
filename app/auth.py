@@ -15,24 +15,23 @@ used so `run.cmd` boots without friction. NEVER set that flag in prod.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import logging
 import os
 import secrets
 import uuid
-from typing import TYPE_CHECKING, Annotated
+from datetime import datetime, timezone
+from typing import Annotated
 
 import bcrypt
 from fastapi import Cookie, Depends, HTTPException, Request, status
 from itsdangerous import BadSignature, TimestampSigner
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
-from .db import User, get_session, session_factory
+from .db import AdminSession, User, get_session, session_factory
 from .ratelimit import client_ip
-
-if TYPE_CHECKING:
-    pass
 
 log = logging.getLogger(__name__)
 
@@ -92,9 +91,17 @@ _signer = TimestampSigner(_secret_key())
 BCRYPT_ROUNDS = max(10, min(14, int(os.environ.get("NKS_WDC_BCRYPT_ROUNDS", "12"))))
 
 
+def _bcrypt_input(plain: str) -> bytes:
+    """bcrypt rejects input over 72 bytes, so longer passwords are hashed first."""
+    raw = plain.encode("utf-8")
+    if len(raw) <= 72:
+        return raw
+    return base64.b64encode(hashlib.sha256(raw).digest())
+
+
 def hash_password(plain: str) -> str:
     return bcrypt.hashpw(
-        plain.encode("utf-8"), bcrypt.gensalt(rounds=BCRYPT_ROUNDS)
+        _bcrypt_input(plain), bcrypt.gensalt(rounds=BCRYPT_ROUNDS)
     ).decode("ascii")
 
 
@@ -106,7 +113,7 @@ def verify_password(plain: str, hashed: str) -> bool:
     corrupted row always reads as an auth failure rather than 500.
     """
     try:
-        return bcrypt.checkpw(plain.encode("utf-8"), hashed.encode("ascii"))
+        return bcrypt.checkpw(_bcrypt_input(plain), hashed.encode("ascii"))
     except Exception:  # noqa: BLE001
         return False
 
@@ -126,7 +133,7 @@ def verify_dummy_password(plain: str) -> bool:
     timing of the real ``verify_password`` call. Always returns ``False``.
     """
     try:
-        bcrypt.checkpw(plain.encode("utf-8"), _DUMMY_HASH.encode("ascii"))
+        bcrypt.checkpw(_bcrypt_input(plain), _DUMMY_HASH.encode("ascii"))
     except Exception:  # noqa: BLE001
         pass
     return False
@@ -147,7 +154,7 @@ def _session_id(cookie_value: str | None) -> str | None:
         return None
     try:
         raw = _signer.unsign(cookie_value.encode("ascii")).decode("utf-8")
-    except BadSignature:
+    except (BadSignature, UnicodeError):
         return None
     _, session_id = _split_session_payload(raw)
     return session_id
@@ -157,7 +164,7 @@ def _fingerprint(signed_cookie: str) -> str:
     """Return the stable session fingerprint used for DB lookup."""
     session_id = _session_id(signed_cookie)
     source = session_id if session_id is not None else signed_cookie
-    return hashlib.sha256(source.encode("ascii")).hexdigest()
+    return hashlib.sha256(source.encode("utf-8")).hexdigest()
 
 
 def issue_session(
@@ -180,7 +187,7 @@ def issue_session(
         try:
             from sqlalchemy import select as _sel
 
-            from .db import AdminSession, User as _User
+            from .db import User as _User
 
             user = db.scalar(_sel(_User).where(_User.username == username))
             if user is not None:
@@ -216,8 +223,35 @@ def read_session(cookie_value: str | None) -> str | None:
         raw = _signer.unsign(cookie_value.encode("ascii"), max_age=effective)
         username, _ = _split_session_payload(raw.decode("utf-8"))
         return username
-    except BadSignature:
+    except (BadSignature, UnicodeError):
         return None
+
+
+def revoke_session(db: Session, cookie_value: str | None) -> None:
+    """Make a signed-out cookie unusable even if somebody kept a copy."""
+    if read_session(cookie_value) is None:
+        return
+    db.execute(
+        update(AdminSession)
+        .where(
+            AdminSession.fingerprint == _fingerprint(cookie_value),
+            AdminSession.revoked_at.is_(None),
+        )
+        .values(revoked_at=datetime.now(timezone.utc))
+    )
+
+
+def revoke_other_sessions(db: Session, user_id: int, cookie_value: str) -> int:
+    result = db.execute(
+        update(AdminSession)
+        .where(
+            AdminSession.user_id == user_id,
+            AdminSession.revoked_at.is_(None),
+            AdminSession.fingerprint != _fingerprint(cookie_value),
+        )
+        .values(revoked_at=datetime.now(timezone.utc))
+    )
+    return result.rowcount
 
 
 def ensure_admin_user() -> None:
@@ -270,11 +304,9 @@ def current_user(
     # Fingerprint-based session row check — best-effort so DB errors never
     # block the admin from logging in.
     try:
-        from datetime import datetime, timezone
-
         from sqlalchemy import select as _sel
 
-        from .db import AdminSession, User as _User
+        from .db import User as _User
 
         fp = _fingerprint(session_cookie)  # type: ignore[arg-type]
         row = db.scalar(_sel(AdminSession).where(AdminSession.fingerprint == fp))

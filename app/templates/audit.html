@@ -49,7 +49,7 @@
       {% for q in saved_queries %}
         <span class="saved-query{% if q.active %} saved-query-active{% endif %}">
           <a href="/admin/audit{{ q.qs }}">{{ q.name }}</a>
-          <form method="post" action="/admin/audit/saved/{{ q.id }}/delete" class="inline" onsubmit="return confirm('Delete saved filter {{ q.name }}?');">
+          <form method="post" action="/admin/audit/saved/{{ q.id }}/delete" class="inline" data-confirm="Delete saved filter {{ q.name }}?">
             <input type="hidden" name="_csrf" value="{{ csrf_token }}">
             <button class="saved-query-x" type="submit" aria-label="Delete">×</button>
           </form>

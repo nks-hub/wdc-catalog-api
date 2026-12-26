@@ -97,6 +97,7 @@ from .auth import (  # noqa: E402
 from .cookies import cookie_secure as _cookie_secure  # noqa: E402
 from .db import create_all, session_factory  # noqa: E402
 from .devices import router as devices_router  # noqa: E402
+from .identity import replace_known_placeholder_passwords  # noqa: E402
 from .service import (  # noqa: E402
     seed_from_json,
 )
@@ -115,6 +116,10 @@ _SEED_DIR = _APP_DIR / "data" / "apps"
 async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     create_all()
     ensure_admin_user()
+    with session_factory() as db:
+        if replace_known_placeholder_passwords(db):
+            log.info("Replaced the known password of placeholder accounts")
+        db.commit()
     _warn_if_dev_in_prod()
     with session_factory() as db:
         count = seed_from_json(db, _SEED_DIR)

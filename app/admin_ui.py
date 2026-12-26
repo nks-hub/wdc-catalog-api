@@ -7,8 +7,10 @@ writer can't inject messages into rendered pages.
 
 from __future__ import annotations
 
+import ipaddress
+import re
 import time
-from typing import Annotated
+from typing import Annotated, Callable
 
 from fastapi import (
     APIRouter,
@@ -22,10 +24,14 @@ from fastapi import (
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from sqlalchemy.orm import Session
 
-from .auth import current_user
+from . import admin_users
+from .auth import SESSION_COOKIE, current_user, revoke_other_sessions
 from .cookies import cookie_secure
 from .csrf import require_csrf
-from .db import _engine, get_session
+from .db import DeviceConfig, DeviceSnapshot, _engine, get_session
+from .device_ids import normalize_device_id
+from .device_store import delete_device, restore_snapshot
+from .devices import SELF_REGISTERED_ROLES
 from .generators import GENERATORS, run_generator
 from .identity import can_use_admin_ui, ensure_paired_account, get_user, paired_account
 from .service import (
@@ -162,25 +168,12 @@ def _pop_flash(cookie: str | None) -> dict | None:
 
     from itsdangerous import BadSignature, SignatureExpired
 
-    # Cookie is base64(signed-bytes). Older cookies (pre-b64 wrapping)
-    # still round-trip because itsdangerous tolerates trailing = padding
-    # and urlsafe alphabet overlaps its own signature alphabet — the
-    # decode step just becomes a no-op if the value wasn't base64'd.
     try:
         padded = cookie + "=" * (-len(cookie) % 4)
         signed_bytes = _b64.urlsafe_b64decode(padded.encode("ascii"))
-    except (ValueError, UnicodeEncodeError):
-        signed_bytes = cookie.encode("utf-8", errors="replace")
-
-    try:
         raw = _flash_signer().unsign(signed_bytes, max_age=30).decode("utf-8")
-    except (BadSignature, SignatureExpired, UnicodeDecodeError):
-        # Legacy unsigned cookies written before the signing change —
-        # accept once so the rollout doesn't eat flashes mid-deploy.
-        if "|" in cookie:
-            raw = cookie
-        else:
-            return None
+    except (BadSignature, SignatureExpired, ValueError):
+        return None
     if "|" not in raw:
         return None
     kind, _, message = raw.partition("|")
@@ -189,6 +182,41 @@ def _pop_flash(cookie: str | None) -> dict | None:
 
 def _clear_flash(response) -> None:
     response.delete_cookie("flash")
+
+
+def _optional_int(raw: str, low: int, high: int) -> int | None:
+    """Value of an optional number field, clamped. ValueError if not a number."""
+    return max(low, min(int(raw), high)) if raw.strip() else None
+
+
+def _csv_row(values: list) -> list:
+    """Keep spreadsheets from running a user-supplied cell as a formula."""
+    return [
+        f"'{v}" if isinstance(v, str) and v.startswith(("=", "+", "-", "@")) else v
+        for v in values
+    ]
+
+
+def _device_or_404(db: Session, device_id: str) -> DeviceConfig:
+    """Admins work with the devices of every account."""
+    device = db.get(DeviceConfig, normalize_device_id(device_id))
+    if device is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Device not found")
+    return device
+
+
+def _snapshot_or_404(
+    db: Session, device_id: str, snapshot_id: int
+) -> tuple[DeviceConfig, DeviceSnapshot]:
+    device = _device_or_404(db, device_id)
+    snap = db.get(DeviceSnapshot, snapshot_id)
+    if (
+        snap is None
+        or snap.device_id != device.device_id
+        or snap.account_id != device.user_id
+    ):
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Snapshot not found")
+    return device, snap
 
 
 def _parse_iso_date(raw: str):
@@ -721,7 +749,12 @@ def current_user_with_2fa_gate(
     admin is forced to pair an authenticator before continuing.
     """
     acct = paired_account(db, username)
-    if get_user(db, username) is None or (acct and not can_use_admin_ui(acct)):
+    user = get_user(db, username)
+    if (
+        user is None
+        or (acct is None and user.account_id is not None)
+        or (acct is not None and not can_use_admin_ui(acct))
+    ):
         raise HTTPException(
             status_code=status.HTTP_302_FOUND,
             detail="Not authenticated",
@@ -1040,9 +1073,25 @@ def admin_user_detail(
     flash: Annotated[str | None, Cookie(alias="flash")] = None,
     db: Session = Depends(get_session),
 ) -> HTMLResponse:
+    response = _render_user_detail(
+        request, username, db, user_id, flash=_pop_flash(flash)
+    )
+    _clear_flash(response)
+    return response
+
+
+def _render_user_detail(
+    request: Request,
+    username: str,
+    db: Session,
+    user_id: int,
+    *,
+    new_password: str | None = None,
+    flash: dict | None = None,
+) -> HTMLResponse:
     from sqlalchemy import func as _func, or_ as _or_, select as _sel
 
-    from .db import Account, AuditEvent, DeviceConfig, RevokedToken
+    from .db import Account, AuditEvent, RevokedToken
     from .roles import Role
 
     acct = db.get(Account, user_id)
@@ -1123,79 +1172,78 @@ def admin_user_detail(
         sessions=sessions,
         user_events=user_events,
         user_events_total=user_events_total,
-        new_password=None,
+        new_password=new_password,
         roles=[r.value for r in Role],
-        flash=_pop_flash(flash),
+        flash=flash,
     )
-    response = templates.TemplateResponse(request, "user_detail.html", ctx)
-    _clear_flash(response)
-    return response
+    return templates.TemplateResponse(request, "user_detail.html", ctx)
+
+
+def _user_action(
+    user_id: int, action: Callable[[], object], done: str, target: str | None = None
+) -> RedirectResponse:
+    """Run an operation of the JSON admin API, so both interfaces follow the
+    same rules, and show a refusal as a flash message."""
+    page = f"/admin/users/{user_id}"
+    try:
+        action()
+    except HTTPException as exc:
+        if exc.status_code == status.HTTP_404_NOT_FOUND:
+            raise
+        return _redirect(page, "error", str(exc.detail))
+    return _redirect(target or page, "success", done)
 
 
 @router.post("/admin/users/{user_id}/role", dependencies=[Depends(require_csrf)])
 def admin_change_role(
+    request: Request,
     user_id: int,
     username: Annotated[str, Depends(current_user)],
     role: Annotated[str, Form()],
     db: Session = Depends(get_session),
 ) -> RedirectResponse:
-    from .db import Account
     from .roles import Role
 
-    acct = db.get(Account, user_id)
-    if acct is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "User not found")
     try:
-        Role(role)
+        body = admin_users.ChangeRoleRequest(role=Role(role))
     except ValueError:
         return _redirect(f"/admin/users/{user_id}", "error", f"Unknown role: {role}")
-    acct.role = role
-    acct.token_version = (acct.token_version or 1) + 1
-    from ._cache import invalidate_stats
-
-    invalidate_stats()
-    return _redirect(f"/admin/users/{user_id}", "success", f"Role → {role}")
+    caller = ensure_paired_account(db, username)
+    return _user_action(
+        user_id,
+        lambda: admin_users.change_role(user_id, body, request, caller, db),
+        f"Role → {role}",
+    )
 
 
 @router.post("/admin/users/{user_id}/suspend", dependencies=[Depends(require_csrf)])
 def admin_suspend(
+    request: Request,
     user_id: int,
     username: Annotated[str, Depends(current_user)],
     db: Session = Depends(get_session),
 ) -> RedirectResponse:
-    from datetime import datetime, timezone
-
-    from .db import Account
-
-    acct = db.get(Account, user_id)
-    if acct is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "User not found")
-    acct.suspended_at = datetime.now(timezone.utc)
-    acct.token_version = (acct.token_version or 1) + 1
-    from ._cache import invalidate_stats
-
-    invalidate_stats()
-    return _redirect(f"/admin/users/{user_id}", "success", "Account suspended")
+    caller = ensure_paired_account(db, username)
+    return _user_action(
+        user_id,
+        lambda: admin_users.suspend_user(user_id, request, caller, db),
+        "Account suspended",
+    )
 
 
 @router.post("/admin/users/{user_id}/resume", dependencies=[Depends(require_csrf)])
 def admin_resume(
+    request: Request,
     user_id: int,
     username: Annotated[str, Depends(current_user)],
     db: Session = Depends(get_session),
 ) -> RedirectResponse:
-    from .db import Account
-
-    acct = db.get(Account, user_id)
-    if acct is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "User not found")
-    acct.suspended_at = None
-    acct.failed_login_count = 0
-    acct.locked_until = None
-    from ._cache import invalidate_stats
-
-    invalidate_stats()
-    return _redirect(f"/admin/users/{user_id}", "success", "Account resumed")
+    caller = ensure_paired_account(db, username)
+    return _user_action(
+        user_id,
+        lambda: admin_users.resume_user(user_id, request, caller, db),
+        "Account resumed",
+    )
 
 
 @router.post("/admin/users/{user_id}/unlock", dependencies=[Depends(require_csrf)])
@@ -1228,18 +1276,15 @@ def admin_unlock(
     acct.failed_login_count = 0
     acct.locked_until = None
     if was_locked:
-        try:
-            _audit.emit(
-                db,
-                actor=None,
-                action="user.unlocked",
-                request=request,
-                resource_type="account",
-                resource_id=str(acct.id),
-                detail={"email": acct.email},
-            )
-        except Exception:  # noqa: BLE001
-            pass
+        _audit.emit(
+            db,
+            actor=ensure_paired_account(db, username),
+            action="user.unlocked",
+            request=request,
+            resource_type="account",
+            resource_id=str(acct.id),
+            detail={"email": acct.email},
+        )
     # Safe-prefix guard prevents open-redirect via user-controlled `next`.
     if next and next.startswith("/admin/"):
         return _redirect(next, "success", "Lockout cleared")
@@ -1255,46 +1300,22 @@ def admin_reset_password(
     username: Annotated[str, Depends(current_user)],
     db: Session = Depends(get_session),
 ) -> HTMLResponse:
-    import secrets as _secrets
-
-    from .auth import hash_password as _hash
-    from .db import Account
-
-    acct = db.get(Account, user_id)
-    if acct is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "User not found")
-    new_pw = _secrets.token_urlsafe(18)
-    acct.password_hash = _hash(new_pw)
-    acct.token_version = (acct.token_version or 1) + 1
-    db.flush()
-    # Render the detail page directly so the new password is shown once.
-    from .roles import Role
-
-    ctx = base_context(
+    caller = ensure_paired_account(db, username)
+    try:
+        result = admin_users.reset_password(user_id, request, caller, db)
+    except HTTPException as exc:
+        if exc.status_code == status.HTTP_404_NOT_FOUND:
+            raise
+        return _redirect(f"/admin/users/{user_id}", "error", str(exc.detail))
+    # Rendered directly: the password is shown once and never stored.
+    return _render_user_detail(
         request,
         username,
-        user={
-            "id": acct.id,
-            "email": acct.email,
-            "role": acct.role,
-            "suspended": acct.suspended_at is not None,
-            "token_version": acct.token_version,
-            "failed_login_count": acct.failed_login_count or 0,
-            "locked_until": acct.locked_until.isoformat()
-            if acct.locked_until
-            else None,
-            "created_at": acct.created_at.isoformat() if acct.created_at else None,
-            "last_login_at": acct.last_login_at.isoformat()
-            if acct.last_login_at
-            else None,
-            "device_count": 0,
-        },
-        sessions=[],
-        new_password=new_pw,
-        roles=[r.value for r in Role],
+        db,
+        user_id,
+        new_password=result.temp_password,
         flash={"kind": "success", "message": "Password reset"},
     )
-    return templates.TemplateResponse(request, "user_detail.html", ctx)
 
 
 @router.post(
@@ -1306,50 +1327,28 @@ def admin_revoke_tokens(
     username: Annotated[str, Depends(current_user)],
     db: Session = Depends(get_session),
 ) -> RedirectResponse:
-    from . import audit as _audit
-    from .db import Account
-
-    acct = db.get(Account, user_id)
-    if acct is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "User not found")
-    previous = acct.token_version or 1
-    acct.token_version = previous + 1
-
-    actor = ensure_paired_account(db, username)
-    _audit.emit(
-        db,
-        request=request,
-        actor=actor,
-        action="user.tokens_revoked",
-        resource_type="account",
-        resource_id=str(acct.id),
-        detail={
-            "target_email": acct.email,
-            "token_version_before": previous,
-            "token_version_after": acct.token_version,
-        },
-    )
-    return _redirect(
-        f"/admin/users/{user_id}", "success", "All outstanding tokens invalidated"
+    caller = ensure_paired_account(db, username)
+    return _user_action(
+        user_id,
+        lambda: admin_users.revoke_user_tokens(user_id, request, caller, db),
+        "All outstanding tokens invalidated",
     )
 
 
 @router.post("/admin/users/{user_id}/delete", dependencies=[Depends(require_csrf)])
 def admin_delete_user(
+    request: Request,
     user_id: int,
     username: Annotated[str, Depends(current_user)],
     db: Session = Depends(get_session),
 ) -> RedirectResponse:
-    from .db import Account
-
-    acct = db.get(Account, user_id)
-    if acct is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "User not found")
-    db.delete(acct)
-    from ._cache import invalidate_stats
-
-    invalidate_stats()
-    return _redirect("/admin/users", "success", "Account deleted")
+    caller = ensure_paired_account(db, username)
+    return _user_action(
+        user_id,
+        lambda: admin_users.delete_user(user_id, request, caller, db),
+        "Account deleted",
+        target="/admin/users",
+    )
 
 
 @router.get("/admin/search", response_class=HTMLResponse)
@@ -1685,57 +1684,30 @@ def admin_mint_invite(
     ttl_hours: Annotated[int, Form()] = 48,
     db: Session = Depends(get_session),
 ) -> HTMLResponse:
-    from datetime import datetime, timedelta, timezone
-    import uuid as _uuid
-
-    from sqlalchemy import select as _sel
-
-    from .admin_invites import _serializer
-    from .db import Account
+    from .admin_invites import mint_invite
     from .roles import Role
 
+    minted = None
     try:
-        role_enum = Role(role)
+        minted = mint_invite(
+            db,
+            request,
+            ensure_paired_account(db, username),
+            email=email,
+            role=Role(role),
+            ttl_hours=max(1, min(ttl_hours, 168)),
+        )
+        flash = {"kind": "success", "message": "Invite minted — copy the token now"}
     except ValueError:
-        ctx = base_context(
-            request,
-            username,
-            roles=[r.value for r in Role if r != Role.readonly],
-            minted=None,
-            flash={"kind": "error", "message": f"Unknown role: {role}"},
-        )
-        return templates.TemplateResponse(request, "invites.html", ctx)
-
-    email_n = email.strip().lower()
-    if db.scalar(_sel(Account).where(Account.email == email_n)):
-        ctx = base_context(
-            request,
-            username,
-            roles=[r.value for r in Role if r != Role.readonly],
-            minted=None,
-            flash={"kind": "error", "message": "Account already exists"},
-        )
-        return templates.TemplateResponse(request, "invites.html", ctx)
-
-    expires = datetime.now(timezone.utc) + timedelta(hours=max(1, min(ttl_hours, 168)))
-    payload = {
-        "email": email_n,
-        "role": role_enum.value,
-        "nonce": _uuid.uuid4().hex,
-        "exp": int(expires.timestamp()),
-    }
-    token = _serializer().dumps(payload)
+        flash = {"kind": "error", "message": f"Unknown role: {role}"}
+    except HTTPException as exc:
+        flash = {"kind": "error", "message": str(exc.detail)}
     ctx = base_context(
         request,
         username,
         roles=[r.value for r in Role if r != Role.readonly],
-        minted={
-            "email": email_n,
-            "role": role_enum.value,
-            "expires_at": expires.isoformat(),
-            "token": token,
-        },
-        flash={"kind": "success", "message": "Invite minted — copy the token now"},
+        minted=minted.model_dump() if minted else None,
+        flash=flash,
     )
     return templates.TemplateResponse(request, "invites.html", ctx)
 
@@ -1769,10 +1741,7 @@ def admin_retention_page(
     )
     device_rows = db.scalars(
         _sel(SnapshotRetentionPolicy)
-        .where(
-            SnapshotRetentionPolicy.account_id == acct.id,
-            SnapshotRetentionPolicy.device_id.is_not(None),
-        )
+        .where(SnapshotRetentionPolicy.device_id.is_not(None))
         .order_by(SnapshotRetentionPolicy.device_id)
     ).all()
     device_policies = [
@@ -1788,7 +1757,7 @@ def admin_retention_page(
     taken = {p["device_id"] for p in device_policies}
     devices_rows = db.scalars(
         _sel(DeviceConfig)
-        .where(DeviceConfig.user_id == acct.id)
+        .where(DeviceConfig.user_id.is_not(None))
         .order_by(DeviceConfig.device_id)
     ).all()
     devices = [
@@ -1848,21 +1817,19 @@ def admin_add_device_retention(
 
     from . import audit as _audit
     from .db import DeviceConfig, SnapshotRetentionPolicy
-    from .device_ids import normalize_device_id
 
     acct = ensure_paired_account(db, username)
     dev_id = normalize_device_id(device_id)
     dev = db.get(DeviceConfig, dev_id)
-    if dev is None or dev.user_id != acct.id:
-        return _redirect(
-            "/admin/retention", "error", "Device not found on your account"
-        )
+    if dev is None or dev.user_id is None:
+        return _redirect("/admin/retention", "error", "Device not found")
+    try:
+        expire_days = _optional_int(auto_expire_days, 1, 3650)
+    except ValueError:
+        return _redirect("/admin/retention", "error", "Expire days must be a number")
 
     existing = db.scalar(
-        _sel(SnapshotRetentionPolicy).where(
-            SnapshotRetentionPolicy.account_id == acct.id,
-            SnapshotRetentionPolicy.device_id == dev_id,
-        )
+        _sel(SnapshotRetentionPolicy).where(SnapshotRetentionPolicy.device_id == dev_id)
     )
     if existing is not None:
         return _redirect(
@@ -1871,12 +1838,12 @@ def admin_add_device_retention(
 
     policy_detail = {
         "keep_last_n_auto": max(1, min(keep_last_n_auto, 500)),
-        "auto_expire_days": int(auto_expire_days) if auto_expire_days.strip() else None,
+        "auto_expire_days": expire_days,
         "keep_labeled_forever": bool(keep_labeled_forever),
     }
     db.add(
         SnapshotRetentionPolicy(
-            account_id=acct.id,
+            account_id=dev.user_id,
             device_id=dev_id,
             keep_last_n_auto=policy_detail["keep_last_n_auto"],
             auto_expire_days=policy_detail["auto_expire_days"],
@@ -1908,15 +1875,11 @@ def admin_delete_device_retention(
 
     from . import audit as _audit
     from .db import SnapshotRetentionPolicy
-    from .device_ids import normalize_device_id
 
     acct = ensure_paired_account(db, username)
     dev_id = normalize_device_id(device_id)
     row = db.scalar(
-        _sel(SnapshotRetentionPolicy).where(
-            SnapshotRetentionPolicy.account_id == acct.id,
-            SnapshotRetentionPolicy.device_id == dev_id,
-        )
+        _sel(SnapshotRetentionPolicy).where(SnapshotRetentionPolicy.device_id == dev_id)
     )
     if row is None:
         return _redirect("/admin/retention", "error", "Override not found")
@@ -1959,7 +1922,10 @@ def admin_set_retention_policy(
             SnapshotRetentionPolicy.device_id.is_(None),
         )
     )
-    expire_days = int(auto_expire_days) if auto_expire_days.strip() else None
+    try:
+        expire_days = _optional_int(auto_expire_days, 1, 3650)
+    except ValueError:
+        return _redirect("/admin/retention", "error", "Expire days must be a number")
     keep_labeled = bool(keep_labeled_forever)
     before = (
         {
@@ -2049,15 +2015,7 @@ def admin_devices_list(
 
     from .db import DeviceConfig, count_query
 
-    acct = ensure_paired_account(db, username)
-    # F91.16: admins see every account's devices — multi-tenant view so
-    # WDC desktop pushes (which land under the SSO email's Account row,
-    # e.g. lury@lury.cz) are visible alongside the admin-panel's paired
-    # Account (lury@admin.local). Non-admins stay scoped to their own row.
-    if acct.role == "admin":
-        stmt = _sel(DeviceConfig)
-    else:
-        stmt = _sel(DeviceConfig).where(DeviceConfig.user_id == acct.id)
+    stmt = _sel(DeviceConfig)
     total = count_query(db, stmt)
     rows = db.scalars(
         stmt.order_by(DeviceConfig.last_seen_at.desc().nullslast()).limit(200)
@@ -2072,9 +2030,6 @@ def admin_devices_list(
             dt = dt.replace(tzinfo=timezone.utc)
         return (now_utc - dt).total_seconds() < 300
 
-    # F91.16: load owning Account emails so the admin multi-tenant view
-    # can label each row with its user. Done in one query per page load
-    # (not per device) to keep the list endpoint responsive.
     from .db import Account as _Account
 
     user_ids = {d.user_id for d in rows if d.user_id is not None}
@@ -2092,8 +2047,6 @@ def admin_devices_list(
             "last_seen_at": d.last_seen_at.isoformat() if d.last_seen_at else None,
             "site_count": d.site_count,
             "online": _online(d.last_seen_at),
-            # Extra field for admin-view rendering; template can ignore it
-            # when it's not set (non-admin flow where only own devices show).
             "owner_email": owners.get(d.user_id),
         }
         for d in rows
@@ -2123,14 +2076,13 @@ def admin_device_snapshots(
     db: Session = Depends(get_session),
 ) -> HTMLResponse:
     from . import snapshots as _snap
-    from .device_ids import normalize_device_id
 
-    acct = ensure_paired_account(db, username)
-    dev_id = normalize_device_id(device_id)
+    device = _device_or_404(db, device_id)
+    dev_id = device.device_id
     rows, total = _snap.list_snapshots(
         db,
         device_id=dev_id,
-        account_id=acct.id,
+        account_id=device.user_id,
         kind=kind or None,
         label_like=label_like or None,
         offset=offset,
@@ -2186,27 +2138,20 @@ def admin_restore_snapshot(
     db: Session = Depends(get_session),
 ) -> RedirectResponse:
     from . import audit as _audit
-    from . import snapshots as _snap
-    from .db import DeviceSnapshot
-    from .device_ids import normalize_device_id
 
     acct = ensure_paired_account(db, username)
-    dev_id = normalize_device_id(device_id)
-    target = db.get(DeviceSnapshot, snapshot_id)
-    if target is None or target.device_id != dev_id or target.account_id != acct.id:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Snapshot not found")
-    current = _snap.get_head(db, dev_id)
-    previous_head_id = current.id if current is not None else None
-    if current is not None and current.id != target.id:
-        _snap.create_snapshot(
-            db,
-            device_id=dev_id,
-            account_id=acct.id,
-            payload=_snap.unpack_payload(current, db=db),
-            kind="pre_restore",
-            label=f"pre-restore-to-#{target.id}",
+    device, target = _snapshot_or_404(db, device_id, snapshot_id)
+    dev_id = device.device_id
+    page = f"/admin/devices/{dev_id}/snapshots"
+    try:
+        previous_head_id = restore_snapshot(db, device, target, updated_by="admin-ui")
+    except PermissionError:
+        return _redirect(
+            page,
+            "error",
+            "Encrypted with a passphrase. Restore it through the API with "
+            "X-WDC-Passphrase.",
         )
-    _snap.set_head(db, dev_id, target.id, updated_by="admin-ui")
     _audit.emit(
         db,
         request=request,
@@ -2220,10 +2165,30 @@ def admin_restore_snapshot(
             "target_label": target.label,
         },
     )
-    return _redirect(
-        f"/admin/devices/{dev_id}/snapshots",
-        "success",
-        f"Restored #{snapshot_id} as HEAD",
+    return _redirect(page, "success", f"Restored #{snapshot_id} as HEAD")
+
+
+@router.get("/admin/devices/{device_id}/snapshots/{snapshot_id:int}/download")
+def admin_download_snapshot(
+    device_id: str,
+    snapshot_id: int,
+    username: Annotated[str, Depends(current_user)],
+    db: Session = Depends(get_session),
+) -> Response:
+    import json as _json
+
+    from . import snapshots as _snap
+
+    device, snap = _snapshot_or_404(db, device_id, snapshot_id)
+    try:
+        payload = _snap.unpack_payload(snap, db=db)
+    except PermissionError as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc))
+    filename = f"snapshot-{device.device_id}-{snap.id}.json"
+    return Response(
+        _json.dumps(_snap.export_envelope(snap, payload), indent=2),
+        media_type="application/json",
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 
@@ -2245,14 +2210,9 @@ def admin_snapshot_detail(
     import json as _json
 
     from . import snapshots as _snap
-    from .db import DeviceSnapshot
-    from .device_ids import normalize_device_id
 
-    acct = ensure_paired_account(db, username)
-    dev_id = normalize_device_id(device_id)
-    snap = db.get(DeviceSnapshot, snapshot_id)
-    if snap is None or snap.device_id != dev_id or snap.account_id != acct.id:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Snapshot not found")
+    device, snap = _snapshot_or_404(db, device_id, snapshot_id)
+    dev_id = device.device_id
 
     head = _snap.get_head(db, dev_id)
     is_head = head is not None and head.id == snap.id
@@ -2321,7 +2281,6 @@ def admin_settings(
     db: Session = Depends(get_session),
 ) -> HTMLResponse:
     from .db import GlobalPolicy
-    from .roles import Role
 
     row = db.get(GlobalPolicy, 1)
     if row is None:
@@ -2353,7 +2312,7 @@ def admin_settings(
             "updated_at": row.updated_at.isoformat() if row.updated_at else None,
             "updated_by_email": row.updated_by_email,
         },
-        roles=[r.value for r in Role],
+        default_roles=SELF_REGISTERED_ROLES,
         flash=_pop_flash(flash),
     )
     response = templates.TemplateResponse(request, "settings.html", ctx)
@@ -2386,12 +2345,22 @@ def admin_save_settings(
 ) -> RedirectResponse:
     from . import audit as _audit
     from .db import GlobalPolicy
-    from .roles import Role
 
+    if default_role not in SELF_REGISTERED_ROLES:
+        return _redirect(
+            "/admin/settings", "error", f"Not allowed as default role: {default_role}"
+        )
     try:
-        Role(default_role)
+        max_bytes = _optional_int(max_bytes_per_user, 0, 2**62)
     except ValueError:
-        return _redirect("/admin/settings", "error", f"Unknown role: {default_role}")
+        return _redirect("/admin/settings", "error", "Storage limit must be a number")
+    cidrs = [c.strip() for c in re.split(r"[\n,]+", admin_ip_allowlist_raw)]
+    cidrs = [c for c in cidrs if c]
+    try:
+        for cidr in cidrs:
+            ipaddress.ip_network(cidr, strict=False)
+    except ValueError as exc:
+        return _redirect("/admin/settings", "error", f"IP allowlist: {exc}")
 
     row = db.get(GlobalPolicy, 1)
     if row is None:
@@ -2423,9 +2392,7 @@ def admin_save_settings(
 
     row.snapshot_keep_last_n = max(1, min(int(snapshot_keep_last_n), 500))
     row.snapshot_retain_days = max(1, min(int(snapshot_retain_days), 3650))
-    row.max_bytes_per_user = (
-        int(max_bytes_per_user) if max_bytes_per_user.strip() else None
-    )
+    row.max_bytes_per_user = max_bytes
     row.registration_enabled = bool(registration_enabled)
     row.default_role = default_role
     row.banner_message = banner_message.strip() or None
@@ -2446,15 +2413,11 @@ def admin_save_settings(
     row.backup_enabled = bool(backup_enabled)
     row.backup_retention_count = max(0, min(int(backup_retention_count), 365))
 
-    # Parse admin IP allowlist — newline/comma separated CIDRs.
-    import re as _re
-
-    _raw_cidrs = _re.split(r"[\n,]+", admin_ip_allowlist_raw)
-    cidrs = [c.strip() for c in _raw_cidrs if c.strip()]
     row.admin_ip_allowlist = cidrs or None
     row.admin_session_idle_days = max(0, min(int(admin_session_idle_days), 3650))
 
-    row.updated_by_email = f"{username}@admin.local"
+    acct = ensure_paired_account(db, username)
+    row.updated_by_email = acct.email
 
     after = {
         "snapshot_keep_last_n": row.snapshot_keep_last_n,
@@ -2479,7 +2442,6 @@ def admin_save_settings(
         k: {"from": before[k], "to": after[k]} for k in after if before[k] != after[k]
     }
     if changed:
-        acct = ensure_paired_account(db, username)
         _audit.emit(
             db,
             request=request,
@@ -2624,7 +2586,6 @@ def admin_device_import_form(
     flash: Annotated[str | None, Cookie(alias="flash")] = None,
     db: Session = Depends(get_session),
 ) -> HTMLResponse:
-    from .device_ids import normalize_device_id
 
     acct = ensure_paired_account(db, username)
     dev_id = normalize_device_id(device_id)
@@ -2653,14 +2614,10 @@ def admin_device_import(
     import json as _json
 
     from . import snapshots as _snap
-    from .db import DeviceConfig
-    from .device_ids import normalize_device_id
 
     acct = ensure_paired_account(db, username)
     dev_id = normalize_device_id(device_id)
-    dev = db.get(DeviceConfig, dev_id)
-    if dev is None or dev.user_id != acct.id:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Device not found")
+    dev = _device_or_404(db, device_id)
 
     try:
         raw = _json.loads(payload)
@@ -2692,7 +2649,7 @@ def admin_device_import(
         snap = _snap.create_snapshot(
             db,
             device_id=dev_id,
-            account_id=acct.id,
+            account_id=dev.user_id,
             payload=config,
             kind="import",
             label=default_label,
@@ -2749,20 +2706,10 @@ def admin_snapshot_compare(
 
     from . import snapshots as _snap
     from .db import DeviceSnapshot
-    from .device_ids import normalize_device_id
 
-    acct = ensure_paired_account(db, username)
-    dev_id = normalize_device_id(device_id)
-
-    # F91.18: admin bypass — admins compare snapshots on any device.
-    # Non-admins remain scoped to their own Account.
-    from .db import DeviceConfig as _DC
-
-    dev_row = db.get(_DC, dev_id)
-    query_account_id = (
-        dev_row.user_id if (acct.role == "admin" and dev_row) else acct.id
-    )
-
+    device = _device_or_404(db, device_id)
+    dev_id = device.device_id
+    query_account_id = device.user_id
     rows, _ = _snap.list_snapshots(
         db, device_id=dev_id, account_id=query_account_id, offset=0, limit=200
     )
@@ -2973,42 +2920,20 @@ def admin_device_snapshots_export(
     from fastapi.responses import StreamingResponse
 
     from . import snapshots as _snap
-    from .db import DeviceConfig
-    from .device_ids import normalize_device_id
 
-    acct = ensure_paired_account(db, username)
-    dev_id = normalize_device_id(device_id)
-    dev = db.get(DeviceConfig, dev_id)
-    if dev is None or dev.user_id != acct.id:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Device not found")
-
-    # Stream everything into an in-memory buffer. Per-device snapshot
-    # counts are bounded by the retention policy so this is cheaper than
-    # wiring a streaming ZIP generator for zero operator benefit.
-    rows, _ = _snap.list_snapshots(
-        db, device_id=dev_id, account_id=acct.id, offset=0, limit=10_000
-    )
-
+    device = _device_or_404(db, device_id)
+    dev_id = device.device_id
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
-        for s in rows:
+        for s in _snap.iter_snapshots(db, device_id=dev_id, account_id=device.user_id):
             try:
                 payload = _snap.unpack_payload(s, db=db)
             except PermissionError:
                 # Variant-B encrypted without passphrase — skip rather
                 # than failing the whole export.
                 continue
-            envelope = {
-                "schema": "nks-wdc-snapshot-v1",
-                "id": s.id,
-                "device_id": s.device_id,
-                "created_at": s.created_at.isoformat() if s.created_at else None,
-                "label": s.label,
-                "kind": s.kind,
-                "checksum": s.checksum,
-                "payload": payload,
-            }
-            safe_label = (s.label or "unlabeled").replace("/", "_")[:40]
+            envelope = _snap.export_envelope(s, payload)
+            safe_label = re.sub(r"[^\w.-]+", "_", s.label or "unlabeled")[:40]
             name = f"{s.id:06d}-{s.kind}-{safe_label}.json"
             zf.writestr(name, _json.dumps(envelope, indent=2, ensure_ascii=False))
 
@@ -3091,18 +3016,20 @@ def admin_audit_csv(
 
         for r in rows:
             writer.writerow(
-                [
-                    r.id,
-                    r.created_at.isoformat() if r.created_at else "",
-                    r.actor_id or "",
-                    r.actor_email or "",
-                    r.action or "",
-                    r.resource_type or "",
-                    r.resource_id or "",
-                    r.ip or "",
-                    r.user_agent or "",
-                    _json.dumps(r.detail, ensure_ascii=False) if r.detail else "",
-                ]
+                _csv_row(
+                    [
+                        r.id,
+                        r.created_at.isoformat() if r.created_at else "",
+                        r.actor_id or "",
+                        r.actor_email or "",
+                        r.action or "",
+                        r.resource_type or "",
+                        r.resource_id or "",
+                        r.ip or "",
+                        r.user_agent or "",
+                        _json.dumps(r.detail, ensure_ascii=False) if r.detail else "",
+                    ]
+                )
             )
             yield buf.getvalue()
             buf.seek(0)
@@ -3227,27 +3154,21 @@ def admin_backup_export_zip(
     archive is not a credential-stuffing weapon.  A manifest.json at the ZIP
     root lists every file with byte length + SHA-256 for integrity checking.
     """
-    from sqlalchemy import select as __sel
-
     from . import audit as _audit
     from . import backup as _backup
-    from .db import Account as _Acct
 
+    acct = ensure_paired_account(db, username)
     zip_bytes, filename, manifest = _backup.generate_backup_bytes(
-        db, actor_email=f"{username}@admin.local"
+        db, actor_email=acct.email
     )
-    try:
-        acct = db.scalar(__sel(_Acct).where(_Acct.email == f"{username}@admin.local"))
-        _audit.emit(
-            db,
-            request=request,
-            actor=acct,
-            action="backup.exported",
-            resource_type="backup",
-            detail={"bytes": len(zip_bytes), "counts": manifest["counts"]},
-        )
-    except Exception:
-        pass
+    _audit.emit(
+        db,
+        request=request,
+        actor=acct,
+        action="backup.exported",
+        resource_type="backup",
+        detail={"bytes": len(zip_bytes), "counts": manifest["counts"]},
+    )
     return Response(
         content=zip_bytes,
         media_type="application/zip",
@@ -3280,8 +3201,9 @@ def admin_backup_run_to_disk(
     except OSError as exc:
         return _redirect("/admin/ops", "error", f"Directory unusable: {exc}")
 
+    acct = ensure_paired_account(db, username)
     zip_bytes, filename, manifest = _backup.generate_backup_bytes(
-        db, actor_email=f"{username}@admin.local"
+        db, actor_email=acct.email
     )
     out_path = os.path.join(directory, filename)
     try:
@@ -3290,7 +3212,6 @@ def admin_backup_run_to_disk(
     except OSError as exc:
         return _redirect("/admin/ops", "error", f"Write failed: {exc}")
 
-    acct = ensure_paired_account(db, username)
     _audit.emit(
         db,
         request=request,
@@ -3551,19 +3472,9 @@ def admin_device_detail(
     from datetime import datetime, timezone
 
     from . import snapshots as _snap
-    from .db import DeviceConfig
-    from .device_ids import normalize_device_id
 
-    acct = ensure_paired_account(db, username)
-    dev_id = normalize_device_id(device_id)
-    dev = db.get(DeviceConfig, dev_id)
-    # F91.18: admins can inspect ANY device; non-admins stay scoped to
-    # their own. Previously the strict `user_id != acct.id` gate 404'd
-    # when an admin browsed a device pushed by a different WDC user.
-    if dev is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Device not found")
-    if acct.role != "admin" and dev.user_id != acct.id:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Device not found")
+    dev = _device_or_404(db, device_id)
+    dev_id = dev.device_id
 
     now_utc = datetime.now(timezone.utc)
     last_seen = dev.last_seen_at
@@ -3571,18 +3482,12 @@ def admin_device_detail(
         last_seen = last_seen.replace(tzinfo=timezone.utc)
     online = bool(last_seen and (now_utc - last_seen).total_seconds() < 300)
 
-    # F91.18: pull from the actual owning account when admin-viewing
-    # someone else's device, so snapshot listings + HEAD lookup work.
-    query_account_id = dev.user_id if acct.role == "admin" else acct.id
     head = _snap.get_head(db, dev_id)
     _, snap_total = _snap.list_snapshots(
-        db, device_id=dev_id, account_id=query_account_id, offset=0, limit=1
+        db, device_id=dev_id, account_id=dev.user_id, offset=0, limit=1
     )
-    # F91.18: grab the 10 most recent snapshots so the device detail
-    # page can show an inline history strip instead of forcing a click
-    # through to /snapshots just to know what's there.
     recent_snaps, _ = _snap.list_snapshots(
-        db, device_id=dev_id, account_id=query_account_id, offset=0, limit=10
+        db, device_id=dev_id, account_id=dev.user_id, offset=0, limit=10
     )
 
     payload_pretty = (
@@ -3591,9 +3496,6 @@ def admin_device_detail(
         else None
     )
 
-    # F91.18: resolve owning Account's email so the template can surface
-    # "Owner: lury@lury.cz" — useful when admin is browsing another
-    # user's device.
     from .db import Account as _Account
 
     owner = db.get(_Account, dev.user_id) if dev.user_id else None
@@ -3622,7 +3524,6 @@ def admin_device_detail(
             else None
         ),
         snapshot_count=snap_total,
-        # F91.18: inline recent-snapshots list on the device detail page.
         recent_snapshots=[
             {
                 "id": s.id,
@@ -3649,16 +3550,12 @@ def admin_device_delete(
     db: Session = Depends(get_session),
 ) -> RedirectResponse:
     from . import audit as _audit
-    from .db import DeviceConfig
-    from .device_ids import normalize_device_id
 
     acct = ensure_paired_account(db, username)
-    dev_id = normalize_device_id(device_id)
-    dev = db.get(DeviceConfig, dev_id)
-    if dev is None or dev.user_id != acct.id:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Device not found")
+    dev = _device_or_404(db, device_id)
+    dev_id = dev.device_id
     dev_name = dev.name
-    db.delete(dev)
+    delete_device(db, dev)
     _audit.emit(
         db,
         request=request,
@@ -4085,6 +3982,7 @@ def admin_change_own_password(
             "/admin/account", "error", "New password must be at least 12 characters"
         )
     user.password_hash = _hash(new_password)
+    revoke_other_sessions(db, user.id, request.cookies.get(SESSION_COOKIE, ""))
     acct = ensure_paired_account(db, username)
     _audit.emit(
         db,
@@ -4315,8 +4213,6 @@ def admin_totp_disable(
 ) -> RedirectResponse:
     """Turn off 2FA. Requires a current code (or recovery code) so a
     stolen session cookie alone can't weaken the account's auth."""
-    import bcrypt as _bcrypt
-
     from . import audit as _audit
     from . import totp as _totp
 
@@ -4324,25 +4220,8 @@ def admin_totp_disable(
     if not acct.totp_enabled or not acct.totp_secret:
         return _redirect("/admin/account", "error", "2FA is not enabled.")
 
-    code_clean = code.strip()
-    ok = False
-    used_recovery = False
-    if code_clean.isdigit() and len(code_clean.replace(" ", "").replace("-", "")) == 6:
-        ok = _totp.verify(acct.totp_secret, code_clean)
-    else:
-        norm = _totp.normalize_recovery_code(code_clean)
-        for line in (acct.totp_recovery_hashes or "").splitlines():
-            if not line.strip():
-                continue
-            try:
-                if _bcrypt.checkpw(norm.encode("utf-8"), line.strip().encode("ascii")):
-                    ok = True
-                    used_recovery = True
-                    break
-            except ValueError:
-                continue
-
-    if not ok:
+    used = _totp.verify_second_factor(acct, code)
+    if used is None:
         return _redirect("/admin/account", "error", "Code didn't match - 2FA stays on.")
 
     acct.totp_enabled = False
@@ -4357,7 +4236,7 @@ def admin_totp_disable(
         action="totp.disabled",
         resource_type="account",
         resource_id=str(acct.id),
-        detail={"used_recovery": used_recovery} if used_recovery else None,
+        detail={"used_recovery": True} if used == "recovery" else None,
     )
 
     return _redirect("/admin/account", "success", "2FA disabled.")

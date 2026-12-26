@@ -25,7 +25,7 @@
   <div class="action-grid">
     <a class="btn" href="/admin/devices/{{ device.device_id }}/snapshots">Browse snapshots</a>
     <a class="btn" href="/admin/devices/{{ device.device_id }}/import">Import backup</a>
-    <form method="post" action="/admin/devices/{{ device.device_id }}/delete" class="inline" onsubmit="return confirm('Delete device {{ device.device_id }} and all its snapshots? This cannot be undone.');">
+    <form method="post" action="/admin/devices/{{ device.device_id }}/delete" class="inline" data-confirm="Delete device {{ device.device_id }} and all its snapshots? This cannot be undone.">
       <input type="hidden" name="_csrf" value="{{ csrf_token }}">
       <button class="btn btn-danger">Delete device</button>
     </form>

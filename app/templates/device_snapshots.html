@@ -43,9 +43,9 @@
         <td>{{ s.size_bytes }}</td>
         <td><code title="{{ s.checksum }}">{{ s.checksum[:12] }}…</code></td>
         <td class="actions">
-          <a class="btn btn-sm" href="/api/v1/devices/{{ device_id }}/backups/{{ s.id }}/download" target="_blank" rel="noopener">download</a>
+          <a class="btn btn-sm" href="/admin/devices/{{ device_id }}/snapshots/{{ s.id }}/download">download</a>
           {% if not head or s.id != head.id %}
-          <form method="post" action="/admin/devices/{{ device_id }}/snapshots/{{ s.id }}/restore" class="inline" onsubmit="return confirm('Restore snapshot #{{ s.id }} as HEAD? A pre_restore snapshot will be taken first so this is reversible.');">
+          <form method="post" action="/admin/devices/{{ device_id }}/snapshots/{{ s.id }}/restore" class="inline" data-confirm="Restore snapshot #{{ s.id }} as HEAD? A pre_restore snapshot will be taken first so this is reversible.">
             <input type="hidden" name="_csrf" value="{{ csrf_token }}">
             <button class="btn btn-sm btn-warn">restore</button>
           </form>

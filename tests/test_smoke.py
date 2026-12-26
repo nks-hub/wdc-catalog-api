@@ -223,37 +223,50 @@ def test_config_sync_round_trip(client: TestClient, smoke_token: str) -> None:
     assert r.status_code == 404
 
 
-def test_config_sync_rejects_invalid_device_id_on_upsert(client: TestClient) -> None:
+def test_config_sync_rejects_invalid_device_id_on_upsert(
+    client: TestClient, smoke_token: str
+) -> None:
     """Device IDs that don't match the strict shape must fail with 400,
     not silently store garbage rows the admin UI can't interpret."""
+    auth = {"Authorization": f"Bearer {smoke_token}"}
     # Empty
-    r = client.post("/api/v1/sync/config", json={"device_id": "", "payload": {}})
+    r = client.post(
+        "/api/v1/sync/config", json={"device_id": "", "payload": {}}, headers=auth
+    )
     assert r.status_code == 400
 
     # Uppercase (we lowercase, but "A!" has a shell metachar)
-    r = client.post("/api/v1/sync/config", json={"device_id": "A!", "payload": {}})
+    r = client.post(
+        "/api/v1/sync/config", json={"device_id": "A!", "payload": {}}, headers=auth
+    )
     assert r.status_code == 400
 
     # Path traversal attempt
     r = client.post(
         "/api/v1/sync/config",
         json={"device_id": "../etc/passwd", "payload": {}},
+        headers=auth,
     )
     assert r.status_code == 400
 
     # Too short (< 3 chars)
-    r = client.post("/api/v1/sync/config", json={"device_id": "ab", "payload": {}})
+    r = client.post(
+        "/api/v1/sync/config", json={"device_id": "ab", "payload": {}}, headers=auth
+    )
     assert r.status_code == 400
 
     # Too long (> 64 chars)
     r = client.post(
         "/api/v1/sync/config",
         json={"device_id": "a" * 65, "payload": {}},
+        headers=auth,
     )
     assert r.status_code == 400
 
     # Whitespace-only
-    r = client.post("/api/v1/sync/config", json={"device_id": "   ", "payload": {}})
+    r = client.post(
+        "/api/v1/sync/config", json={"device_id": "   ", "payload": {}}, headers=auth
+    )
     assert r.status_code == 400
 
 

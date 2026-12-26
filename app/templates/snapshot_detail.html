@@ -19,7 +19,7 @@
   <div class="action-grid">
     <a class="btn" href="/api/v1/devices/{{ snapshot.device_id }}/backups/{{ snapshot.id }}/download" target="_blank" rel="noopener">Download JSON</a>
     {% if not is_head %}
-    <form method="post" action="/admin/devices/{{ snapshot.device_id }}/snapshots/{{ snapshot.id }}/restore" class="inline" onsubmit="return confirm('Restore #{{ snapshot.id }} as HEAD? A pre_restore snapshot is taken first.');">
+    <form method="post" action="/admin/devices/{{ snapshot.device_id }}/snapshots/{{ snapshot.id }}/restore" class="inline" data-confirm="Restore #{{ snapshot.id }} as HEAD? A pre_restore snapshot is taken first.">
       <input type="hidden" name="_csrf" value="{{ csrf_token }}">
       <button class="btn btn-warn">Restore as HEAD</button>
     </form>

@@ -31,7 +31,7 @@
       </label>
       <label>Default role for new accounts
         <select name="default_role">
-          {% for r in roles %}<option value="{{ r }}" {% if r == policy.default_role %}selected{% endif %}>{{ r }}</option>{% endfor %}
+          {% for r in default_roles %}<option value="{{ r }}" {% if r == policy.default_role %}selected{% endif %}>{{ r }}</option>{% endfor %}
         </select>
         <span class="hint">Applied to accounts created via self-registration.</span>
       </label>

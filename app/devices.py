@@ -23,11 +23,15 @@ import jwt
 from jwt import InvalidTokenError as JWTError
 from pydantic import BaseModel, EmailStr, Field
 from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from . import audit, totp
 from .auth import hash_password, verify_dummy_password, verify_password
-from .db import Account, DeviceConfig, RevokedToken, get_session
+from .db import Account, DeviceConfig, GlobalPolicy, RevokedToken, get_session
 from .device_ids import normalize_device_id
+from .device_store import delete_device as delete_device_rows
+from .device_store import record_version, replace_payload
 from .ratelimit import client_ip, limiter
 
 log = logging.getLogger(__name__)
@@ -51,6 +55,10 @@ if not JWT_SECRET:
             "Set NKS_WDC_CATALOG_DEV=1 for local development."
         )
 JWT_ALGORITHM = "HS256"
+
+# Anyone can register, so the configured default role must not grant anything.
+SELF_REGISTERED_ROLES = ("user", "readonly")
+
 JWT_EXPIRE_DAYS = 30
 
 security = HTTPBearer(auto_error=False)
@@ -67,6 +75,12 @@ class RegisterRequest(BaseModel):
 class LoginRequest(BaseModel):
     email: EmailStr
     password: str
+    totp_code: str | None = Field(
+        None,
+        max_length=64,
+        description="Authenticator or recovery code. Required when the account "
+        "has two-factor authentication enabled.",
+    )
 
 
 class TokenResponse(BaseModel):
@@ -200,6 +214,43 @@ def _record_failed_login(account: "Account") -> int:
     return lock_minutes
 
 
+def _audit_login(
+    db: Session,
+    request: Request,
+    account: Account | None,
+    action: str,
+    detail: dict | None = None,
+) -> None:
+    audit.emit(
+        db,
+        request=request,
+        actor=account,
+        action=action,
+        resource_type="account",
+        resource_id=str(account.id) if account else None,
+        detail=detail,
+    )
+
+
+def _reject_login(
+    db: Session, request: Request, account: Account, action: str, reason: str
+) -> None:
+    """Count and audit a failed attempt. Commits, because the exception the
+    caller raises next rolls the session back and lockout would never arm."""
+    detail = {"email": account.email}
+    _audit_login(db, request, account, action, detail)
+    lock_minutes = _record_failed_login(account)
+    if lock_minutes:
+        detail = {
+            **detail,
+            "lock_minutes": lock_minutes,
+            "failed_login_count": account.failed_login_count,
+        }
+        _audit_login(db, request, account, "login.lockout_armed", detail)
+    db.commit()
+    _inc_auth_failure(reason)
+
+
 def _is_revoked(db: Session, jti: str) -> bool:
     """Revocation check with short TTL cache to keep the auth hot-path off
     the DB. Negative results (not revoked) are cached too — worst case a
@@ -220,6 +271,17 @@ def _is_revoked(db: Session, jti: str) -> bool:
 
 
 _WRITE_METHODS = {"POST", "PUT", "PATCH", "DELETE"}
+
+
+def _require_active(account: Account) -> Account:
+    """Suspending an account must also stop the tokens it already has."""
+    if account.suspended_at is not None:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Account is suspended")
+    if account.role == "readonly":
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN, "Account is disabled (read-only)"
+        )
+    return account
 
 
 def get_current_account(
@@ -270,7 +332,7 @@ def get_current_account(
                     continue
             if not in_range:
                 raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid token")
-        return account
+        return _require_active(account)
 
     try:
         payload = decode_token(credentials.credentials)
@@ -295,47 +357,7 @@ def get_current_account(
             account.token_version,
         )
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Token has been revoked")
-    return account
-
-
-def optional_account(
-    credentials: Annotated[
-        HTTPAuthorizationCredentials | None, Depends(security)
-    ] = None,
-    db: Session = Depends(get_session),
-) -> Account | None:
-    """Resolve an Account from a Bearer token, returning ``None`` for
-    anonymous callers. Mirrors the revocation + token-version checks of
-    ``get_current_account`` so revoked / logged-out tokens cannot reach
-    endpoints that branch on ``account is not None`` — earlier this
-    helper accepted any structurally-valid JWT until natural expiry,
-    which let a logged-out user keep upserting config snapshots for
-    weeks past their session end."""
-    if credentials is None:
-        return None
-    try:
-        payload = decode_token(credentials.credentials)
-        account_id = int(payload["sub"])
-        jti = payload.get("jti")
-    except Exception as exc:  # noqa: BLE001
-        log.debug("optional_account rejected token: %s", exc)
-        return None
-    if jti and _is_revoked(db, jti):
-        log.debug("optional_account rejected revoked jti=%s", jti)
-        return None
-    account = db.get(Account, account_id)
-    if account is None:
-        return None
-    token_version = payload.get("tv", 1)
-    if token_version != account.token_version:
-        log.debug(
-            "optional_account rejected stale tv=%s (current %s) for account %s",
-            token_version,
-            account.token_version,
-            account_id,
-        )
-        return None
-    return account
+    return _require_active(account)
 
 
 # ── Auth endpoints ──────────────────────────────────────────────────────
@@ -346,21 +368,25 @@ def optional_account(
 def register(
     request: Request, body: RegisterRequest, db: Session = Depends(get_session)
 ) -> TokenResponse:
-    from . import audit as _audit
-
-    # EmailStr + min_length=8 already validated by Pydantic; we only
-    # need to normalize casing here.
+    policy = db.get(GlobalPolicy, 1)
+    if policy is not None and not policy.registration_enabled:
+        raise HTTPException(status.HTTP_403_FORBIDDEN, "Registration is disabled")
     email = body.email.strip().lower()
     existing = db.scalar(select(Account).where(Account.email == email))
     if existing:
         raise HTTPException(status.HTTP_409_CONFLICT, "Email already registered")
+    role = policy.default_role if policy is not None else "user"
     account = Account(
         email=email,
         password_hash=hash_password(body.password),
+        role=role if role in SELF_REGISTERED_ROLES else "user",
     )
-    db.add(account)
-    db.flush()
-    _audit.emit(
+    try:
+        with db.begin_nested():
+            db.add(account)
+    except IntegrityError:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Email already registered")
+    audit.emit(
         db,
         request=request,
         actor=account,
@@ -384,6 +410,8 @@ def login(
         # Spend the same CPU as the real path so response latency can't
         # be used to enumerate registered emails.
         verify_dummy_password(body.password)
+        _audit_login(db, request, None, "login.failed", {"email": email})
+        db.commit()
         _inc_auth_failure("unknown_email")
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid email or password")
     now = datetime.now(timezone.utc)
@@ -392,90 +420,40 @@ def login(
         if locked_until.tzinfo is None:
             locked_until = locked_until.replace(tzinfo=timezone.utc)
         if locked_until > now:
-            # Emit an audit event + commit BEFORE raising. The attempt
-            # is a distinct signal from regular login.failed — this
-            # account is in cool-down, so a password test here means
-            # someone's pounding on a known-locked door. Wire into
-            # SECURITY_ACTION_ALLOWLIST via audit.emit's hook.
-            from . import audit as _audit
-
-            try:
-                _audit.emit(
-                    db,
-                    request=request,
-                    actor=account,
-                    action="login.locked_out",
-                    resource_type="account",
-                    resource_id=str(account.id),
-                    detail={
-                        "email": account.email,
-                        "locked_until": locked_until.isoformat(),
-                    },
-                )
-                db.commit()
-            except Exception:  # noqa: BLE001
-                # Audit failure must not mask the 423 response.
-                pass
+            # Commit now: the exception below rolls the session back.
+            _audit_login(
+                db,
+                request,
+                account,
+                "login.locked_out",
+                {"email": email, "locked_until": locked_until.isoformat()},
+            )
+            db.commit()
             _inc_auth_failure("locked")
             raise HTTPException(
                 status.HTTP_423_LOCKED,
                 f"Account temporarily locked — try again after {locked_until.isoformat()}",
             )
     if not verify_password(body.password, account.password_hash):
-        lock_minutes = _record_failed_login(account)
-        # Commit so the counter survives the HTTPException that's about
-        # to trigger ``get_session`` rollback. Otherwise lockout never
-        # arms because each failure looks like a fresh first attempt.
-        if lock_minutes:
-            # The threshold just tripped — emit the transition signal.
-            # Distinct from login.locked_out (attempts after lock) and
-            # login.failed (every bad password).
-            from . import audit as _audit
-
-            try:
-                _audit.emit(
-                    db,
-                    request=request,
-                    actor=account,
-                    action="login.lockout_armed",
-                    resource_type="account",
-                    resource_id=str(account.id),
-                    detail={
-                        "email": account.email,
-                        "lock_minutes": lock_minutes,
-                        "failed_login_count": account.failed_login_count,
-                    },
-                )
-            except Exception:  # noqa: BLE001
-                pass
-        db.commit()
-        _inc_auth_failure("bad_password")
+        _reject_login(db, request, account, "login.failed", "bad_password")
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Invalid email or password")
-    if account.suspended_at is not None:
-        raise HTTPException(status.HTTP_403_FORBIDDEN, "Account is suspended")
-    # ``readonly`` is documented in roles.py as "account disabled — data
-    # preserved for audit". Reject the login so the audit row stays
-    # honest and nobody accidentally grants a ``readonly`` account API
-    # access that the rest of the RBAC layer assumed was impossible.
-    if account.role == "readonly":
-        raise HTTPException(
-            status.HTTP_403_FORBIDDEN, "Account is disabled (read-only)"
-        )
+    _require_active(account)
+    if account.totp_enabled:
+        if not body.totp_code:
+            raise HTTPException(
+                status.HTTP_401_UNAUTHORIZED, "Two-factor code required"
+            )
+        if totp.verify_second_factor(account, body.totp_code) is None:
+            _reject_login(db, request, account, "totp.login_failed", "bad_totp")
+            raise HTTPException(
+                status.HTTP_401_UNAUTHORIZED, "Two-factor code did not match"
+            )
     # Successful auth clears the backoff state so a user who mistyped
     # their password a couple of times isn't punished forever.
     account.failed_login_count = 0
     account.locked_until = None
     account.last_login_at = datetime.now(timezone.utc)
-    from . import audit as _audit
-
-    _audit.emit(
-        db,
-        request=request,
-        actor=account,
-        action="login.ok",
-        resource_type="account",
-        resource_id=str(account.id),
-    )
+    _audit_login(db, request, account, "login.ok")
     token = create_token(account.id, email, token_version=account.token_version)
     return TokenResponse(token=token, email=email)
 
@@ -589,6 +567,15 @@ def list_devices(
     return DeviceList(items=items, total=total, limit=limit, offset=offset)
 
 
+def _owned_device(
+    db: Session, account: Account, device_id: str, missing: str = "Device not found"
+) -> DeviceConfig:
+    device = db.get(DeviceConfig, normalize_device_id(device_id))
+    if device is None or device.user_id != account.id:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, missing)
+    return device
+
+
 @router.put("/devices/{device_id}", response_model=SimpleOk)
 def update_device(
     device_id: str,
@@ -599,9 +586,7 @@ def update_device(
     """Update a device's user-visible name. Accepts a JSON body so the
     value is never logged through access logs or reverse-proxy caches
     (query parameters are indexed by most web servers)."""
-    device = db.get(DeviceConfig, device_id)
-    if device is None or device.user_id != account.id:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Device not found")
+    device = _owned_device(db, account, device_id)
     if body.name is not None:
         device.name = body.name
     return SimpleOk(ok=True, device_id=device_id)
@@ -613,10 +598,8 @@ def delete_device(
     account: Account = Depends(get_current_account),
     db: Session = Depends(get_session),
 ) -> SimpleOk:
-    device = db.get(DeviceConfig, device_id)
-    if device is None or device.user_id != account.id:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Device not found")
-    db.delete(device)
+    device = _owned_device(db, account, device_id)
+    delete_device_rows(db, device)
     return SimpleOk(ok=True, removed=device_id)
 
 
@@ -657,9 +640,7 @@ def get_device_config(
     account: Account = Depends(get_current_account),
     db: Session = Depends(get_session),
 ) -> DeviceConfigDetail:
-    device = db.get(DeviceConfig, device_id)
-    if device is None or device.user_id != account.id:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Device not found")
+    device = _owned_device(db, account, device_id)
     return DeviceConfigDetail(
         device_id=device.device_id,
         name=device.name,
@@ -675,12 +656,10 @@ def push_config_to_device(
     account: Account = Depends(get_current_account),
     db: Session = Depends(get_session),
 ) -> SimpleOk:
-    source = db.get(DeviceConfig, body.source_device_id)
-    target = db.get(DeviceConfig, device_id)
-    if source is None or source.user_id != account.id:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Source device not found")
-    if target is None or target.user_id != account.id:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Target device not found")
-    target.payload = source.payload
-    target.updated_at = datetime.now(timezone.utc)
+    source = _owned_device(
+        db, account, body.source_device_id, "Source device not found"
+    )
+    target = _owned_device(db, account, device_id, "Target device not found")
+    replace_payload(db, target, source.payload)
+    record_version(db, target)
     return SimpleOk(ok=True, pushed_from=body.source_device_id, pushed_to=device_id)

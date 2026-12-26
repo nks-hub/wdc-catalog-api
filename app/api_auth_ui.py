@@ -18,12 +18,14 @@ from itsdangerous import BadSignature, SignatureExpired, TimestampSigner
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from . import audit, totp
 from .auth import (
     SESSION_COOKIE,
     SESSION_MAX_AGE,
     _secret_key,
     issue_session,
     optional_user,
+    revoke_session,
     verify_dummy_password,
     verify_password,
 )
@@ -110,13 +112,16 @@ def login_submit(
         # Burn the same CPU as the valid-account path so the unknown-user
         # branch doesn't leak membership via latency.
         verify_dummy_password(password)
-        return templates.TemplateResponse(
-            request,
-            "login.html",
-            base_context(request, None, error="Invalid username or password"),
-            status_code=401,
+    if user is None or not verify_password(password, user.password_hash):
+        audit.emit(
+            db,
+            request=request,
+            actor=None,
+            action="login.failed",
+            resource_type="user",
+            resource_id=str(user.id) if user else None,
+            detail={"username": username.strip()[:64]},
         )
-    if not verify_password(password, user.password_hash):
         return templates.TemplateResponse(
             request,
             "login.html",
@@ -179,11 +184,6 @@ def login_2fa_submit(
     pending: Annotated[str | None, Cookie(alias=_PENDING_COOKIE)] = None,
     db: Session = Depends(get_session),
 ):
-    import bcrypt as _bcrypt
-
-    from . import audit as _audit
-    from . import totp as _totp
-
     username = _read_pending(pending)
     if username is None:
         return RedirectResponse("/login", status_code=status.HTTP_303_SEE_OTHER)
@@ -195,33 +195,9 @@ def login_2fa_submit(
         # minting a session if the account state drifted.
         return RedirectResponse("/login", status_code=status.HTTP_303_SEE_OTHER)
 
-    code_clean = code.strip()
-    ok = False
-    used_recovery = False
-    used_hash: str | None = None
-
-    if (
-        code_clean.replace(" ", "").replace("-", "").isdigit()
-        and len(code_clean.replace(" ", "").replace("-", "")) == _totp.TOTP_DIGITS
-    ):
-        ok = _totp.verify(acct.totp_secret, code_clean)
-    else:
-        norm = _totp.normalize_recovery_code(code_clean)
-        for line in (acct.totp_recovery_hashes or "").splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                if _bcrypt.checkpw(norm.encode("utf-8"), line.encode("ascii")):
-                    ok = True
-                    used_recovery = True
-                    used_hash = line
-                    break
-            except ValueError:
-                continue
-
-    if not ok:
-        _audit.emit(
+    used = totp.verify_second_factor(acct, code)
+    if used is None:
+        audit.emit(
             db,
             request=request,
             actor=acct,
@@ -241,23 +217,14 @@ def login_2fa_submit(
             status_code=401,
         )
 
-    # Burn the recovery code that just got used so it can't replay.
-    if used_recovery and used_hash is not None:
-        remaining = [
-            line.strip()
-            for line in (acct.totp_recovery_hashes or "").splitlines()
-            if line.strip() and line.strip() != used_hash
-        ]
-        acct.totp_recovery_hashes = "\n".join(remaining)
-
-    _audit.emit(
+    audit.emit(
         db,
         request=request,
         actor=acct,
         action="totp.login_ok",
         resource_type="account",
         resource_id=str(acct.id),
-        detail={"used_recovery": True} if used_recovery else None,
+        detail={"used_recovery": True} if used == "recovery" else None,
     )
 
     token = issue_session(user.username, request=request, db=db)
@@ -275,7 +242,11 @@ def login_2fa_submit(
 
 
 @router.post("/logout", dependencies=[Depends(require_csrf)])
-def logout() -> RedirectResponse:
+def logout(
+    session_cookie: Annotated[str | None, Cookie(alias=SESSION_COOKIE)] = None,
+    db: Session = Depends(get_session),
+) -> RedirectResponse:
+    revoke_session(db, session_cookie)
     response = RedirectResponse("/login", status_code=status.HTTP_303_SEE_OTHER)
     response.delete_cookie(SESSION_COOKIE)
     return response
@@ -334,7 +305,6 @@ def auth_sso_callback(
     IdP enforces its own second factor."""
     from fastapi import HTTPException
 
-    from . import audit as _audit
     from . import sso as _sso
     from .devices import create_token
 
@@ -369,7 +339,7 @@ def auth_sso_callback(
         log.warning("SSO login refused: %s", exc)
         return _to_login("sso_forbidden")
 
-    _audit.emit(
+    audit.emit(
         db,
         request=request,
         actor=acct,

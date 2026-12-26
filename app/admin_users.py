@@ -23,6 +23,7 @@ from . import audit
 from ._cache import invalidate_stats
 from .auth import hash_password
 from .db import Account, DeviceConfig, RevokedToken, get_session
+from .identity import delete_account
 from .permissions import require_role
 from .roles import Role
 
@@ -106,6 +107,25 @@ def _target_or_404(db: Session, user_id: int) -> Account:
     if target is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Account not found")
     return target
+
+
+def _require_not_outranked(caller: Account, target: Account) -> None:
+    if not Role(caller.role).implies(Role(target.role)):
+        raise HTTPException(
+            status.HTTP_403_FORBIDDEN,
+            f"Only {target.role} or higher can change this account",
+        )
+
+
+def _device_count(db: Session, account_id: int) -> int:
+    return (
+        db.scalar(
+            select(func.count(DeviceConfig.device_id)).where(
+                DeviceConfig.user_id == account_id
+            )
+        )
+        or 0
+    )
 
 
 def _revoke_all_for(db: Session, account_id: int, *, reason: str) -> int:
@@ -235,15 +255,7 @@ def change_role(
         resource_id=target.id,
         detail={"from": old_role, "to": new_role.value, "target_email": target.email},
     )
-    device_count = (
-        db.scalar(
-            select(func.count(DeviceConfig.device_id)).where(
-                DeviceConfig.user_id == user_id
-            )
-        )
-        or 0
-    )
-    return _row(target, device_count)
+    return _row(target, _device_count(db, user_id))
 
 
 @router.post("/{user_id}/suspend", response_model=AdminUserRow)
@@ -258,6 +270,8 @@ def suspend_user(
         raise HTTPException(
             status.HTTP_403_FORBIDDEN, "Cannot suspend an owner account"
         )
+    if target.id == caller.id:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Cannot suspend your own account")
     target.suspended_at = datetime.now(timezone.utc)
     # Revoke every outstanding token for the suspended account so the
     # session can't limp along until the next natural expiry.
@@ -273,15 +287,7 @@ def suspend_user(
         resource_id=target.id,
         detail={"target_email": target.email},
     )
-    device_count = (
-        db.scalar(
-            select(func.count(DeviceConfig.device_id)).where(
-                DeviceConfig.user_id == user_id
-            )
-        )
-        or 0
-    )
-    return _row(target, device_count)
+    return _row(target, _device_count(db, user_id))
 
 
 @router.post("/{user_id}/resume", response_model=AdminUserRow)
@@ -293,6 +299,8 @@ def resume_user(
 ) -> AdminUserRow:
     target = _target_or_404(db, user_id)
     target.suspended_at = None
+    target.failed_login_count = 0
+    target.locked_until = None
     db.flush()
     invalidate_stats()
     audit.emit(
@@ -304,15 +312,7 @@ def resume_user(
         resource_id=target.id,
         detail={"target_email": target.email},
     )
-    device_count = (
-        db.scalar(
-            select(func.count(DeviceConfig.device_id)).where(
-                DeviceConfig.user_id == user_id
-            )
-        )
-        or 0
-    )
-    return _row(target, device_count)
+    return _row(target, _device_count(db, user_id))
 
 
 @router.post("/{user_id}/reset-password", response_model=ResetPasswordResponse)
@@ -325,10 +325,7 @@ def reset_password(
     """Generate a one-time 16-char password, bcrypt-hash it, return in
     plaintext so the operator can relay it via an out-of-band channel."""
     target = _target_or_404(db, user_id)
-    if Role(target.role) == Role.owner and Role(caller.role) != Role.owner:
-        raise HTTPException(
-            status.HTTP_403_FORBIDDEN, "Only owners can reset an owner's password"
-        )
+    _require_not_outranked(caller, target)
     temp = _secrets.token_urlsafe(12)
     target.password_hash = hash_password(temp)
     # Password reset must invalidate every JWT the old password issued.
@@ -366,14 +363,7 @@ def list_sessions(
         .order_by(RevokedToken.revoked_at.desc())
     ).all()
     active = [r for r in revoked_rows if r.expires_at is None or r.expires_at > now]
-    device_count = (
-        db.scalar(
-            select(func.count(DeviceConfig.device_id)).where(
-                DeviceConfig.user_id == user_id
-            )
-        )
-        or 0
-    )
+    device_count = _device_count(db, user_id)
     return SessionDetail(
         email=target.email,
         token_version=target.token_version,
@@ -405,10 +395,8 @@ def revoke_user_tokens(
     """Invalidate every JWT previously issued to this account by bumping
     the account's ``token_version``. The user must re-login."""
     target = _target_or_404(db, user_id)
-    if Role(target.role) == Role.owner and Role(caller.role) != Role.owner:
-        raise HTTPException(
-            status.HTTP_403_FORBIDDEN, "Only owners can revoke an owner's tokens"
-        )
+    _require_not_outranked(caller, target)
+    previous = target.token_version
     _revoke_all_for(db, target.id, reason="admin-revoke")
     db.flush()
     audit.emit(
@@ -420,18 +408,11 @@ def revoke_user_tokens(
         resource_id=target.id,
         detail={
             "target_email": target.email,
-            "new_token_version": target.token_version,
+            "token_version_before": previous,
+            "token_version_after": target.token_version,
         },
     )
-    device_count = (
-        db.scalar(
-            select(func.count(DeviceConfig.device_id)).where(
-                DeviceConfig.user_id == user_id
-            )
-        )
-        or 0
-    )
-    return _row(target, device_count)
+    return _row(target, _device_count(db, user_id))
 
 
 @router.delete("/{user_id}", status_code=status.HTTP_204_NO_CONTENT)
@@ -456,7 +437,7 @@ def delete_user(
         resource_id=target.id,
         detail={"target_email": target.email},
     )
-    db.delete(target)
+    delete_account(db, target)
     invalidate_stats()
 
 

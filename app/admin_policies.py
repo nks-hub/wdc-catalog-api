@@ -4,12 +4,13 @@ from __future__ import annotations
 
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from . import audit
 from .db import Account, GlobalPolicy, get_session
+from .devices import SELF_REGISTERED_ROLES
 from .permissions import require_role
 from .roles import Role
 
@@ -79,7 +80,12 @@ def update_policy(
     updates = body.model_dump(exclude_unset=True)
     for field, value in updates.items():
         if field == "default_role" and value is not None:
-            value = value.value if isinstance(value, Role) else value
+            value = Role(value).value
+            if value not in SELF_REGISTERED_ROLES:
+                raise HTTPException(
+                    status.HTTP_422_UNPROCESSABLE_CONTENT,
+                    f"Not allowed as default role: {value}",
+                )
         old = getattr(row, field)
         if old != value:
             setattr(row, field, value)

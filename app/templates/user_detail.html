@@ -40,7 +40,7 @@
         <button class="btn">Resume account</button>
       </form>
     {% else %}
-      <form method="post" action="/admin/users/{{ user.id }}/suspend" onsubmit="return confirm('Suspend {{ user.email }}?');">
+      <form method="post" action="/admin/users/{{ user.id }}/suspend" data-confirm="Suspend {{ user.email }}?">
         <input type="hidden" name="_csrf" value="{{ csrf_token }}">
         <button class="btn btn-warn">Suspend account</button>
       </form>
@@ -53,17 +53,17 @@
     </form>
     {% endif %}
 
-    <form method="post" action="/admin/users/{{ user.id }}/revoke-tokens" onsubmit="return confirm('Invalidate every outstanding JWT for {{ user.email }}?');">
+    <form method="post" action="/admin/users/{{ user.id }}/revoke-tokens" data-confirm="Invalidate every outstanding JWT for {{ user.email }}?">
       <input type="hidden" name="_csrf" value="{{ csrf_token }}">
       <button class="btn btn-warn">Revoke all tokens</button>
     </form>
 
-    <form method="post" action="/admin/users/{{ user.id }}/reset-password" onsubmit="return confirm('Generate a new password? The old one stops working immediately.');">
+    <form method="post" action="/admin/users/{{ user.id }}/reset-password" data-confirm="Generate a new password? The old one stops working immediately.">
       <input type="hidden" name="_csrf" value="{{ csrf_token }}">
       <button class="btn">Reset password</button>
     </form>
 
-    <form method="post" action="/admin/users/{{ user.id }}/delete" onsubmit="return confirm('Delete {{ user.email }}? This is permanent.');">
+    <form method="post" action="/admin/users/{{ user.id }}/delete" data-confirm="Delete {{ user.email }}? This is permanent.">
       <input type="hidden" name="_csrf" value="{{ csrf_token }}">
       <button class="btn btn-danger">Delete account</button>
     </form>

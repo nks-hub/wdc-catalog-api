@@ -98,7 +98,7 @@
       </label>
     </fieldset>
     <div class="form-actions">
-      <button class="btn btn-warn" onclick="return confirm('Disable 2FA? Your account will again be protected only by password.');">Disable 2FA</button>
+      <button class="btn btn-warn" data-confirm="Disable 2FA? Your account will again be protected only by password.">Disable 2FA</button>
     </div>
   </form>
   {% else %}
@@ -125,7 +125,7 @@
         <td class="nowrap">{{ s.last_seen_at[:19] }}</td>
         <td class="actions">
           {% if not s.is_current %}
-          <form method="post" action="/admin/account/sessions/{{ s.id }}/kill" class="inline" onsubmit="return confirm('Kill this session? The other browser will be signed out.');">
+          <form method="post" action="/admin/account/sessions/{{ s.id }}/kill" class="inline" data-confirm="Kill this session? The other browser will be signed out.">
             <input type="hidden" name="_csrf" value="{{ csrf_token }}">
             <button class="btn btn-sm btn-warn">kill</button>
           </form>
@@ -141,7 +141,7 @@
   <p class="meta-note">Showing 10 of {{ sessions|length }} sessions · use <em>Kill all other sessions</em> below to sweep older ones.</p>
   {% endif %}
   {% if sessions | selectattr('is_current', 'equalto', false) | list | length %}
-  <form method="post" action="/admin/account/sessions/kill-others" class="inline" onsubmit="return confirm('Kill every other active session? Other browsers will be signed out.');" style="margin-top: var(--space-3);">
+  <form method="post" action="/admin/account/sessions/kill-others" class="inline" data-confirm="Kill every other active session? Other browsers will be signed out." style="margin-top: var(--space-3);">
     <input type="hidden" name="_csrf" value="{{ csrf_token }}">
     <button class="btn btn-warn">Kill all other sessions</button>
   </form>
@@ -238,7 +238,7 @@
         </td>
         <td class="actions">
           {% if not t.revoked_at %}
-          <form method="post" action="/admin/account/tokens/{{ t.id }}/revoke" class="inline" onsubmit="return confirm('Revoke {{ t.name }}? This cannot be undone.');">
+          <form method="post" action="/admin/account/tokens/{{ t.id }}/revoke" class="inline" data-confirm="Revoke {{ t.name }}? This cannot be undone.">
             <input type="hidden" name="_csrf" value="{{ csrf_token }}">
             <button class="btn btn-sm btn-warn">revoke</button>
           </form>

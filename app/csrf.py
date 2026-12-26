@@ -61,7 +61,11 @@ def require_csrf(
     """
     if request.method.upper() in {"GET", "HEAD", "OPTIONS"}:
         return
-    if not cookie or not token or not secrets.compare_digest(cookie, token):
+    if (
+        not cookie
+        or not token
+        or not secrets.compare_digest(cookie.encode("utf-8"), token.encode("utf-8"))
+    ):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="CSRF token invalid",

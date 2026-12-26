@@ -23,7 +23,7 @@
           <button class="btn btn-primary" type="submit">Auto-generate</button>
         </form>
       {% endif %}
-      <form method="post" action="/admin/apps/{{ app.id }}/delete" class="inline" onsubmit="return confirm('Delete {{ app.id }} and all releases?')">
+      <form method="post" action="/admin/apps/{{ app.id }}/delete" class="inline" data-confirm="Delete {{ app.id }} and all releases?">
         <input type="hidden" name="_csrf" value="{{ csrf_token }}">
         <button class="btn btn-danger" type="submit">Delete app</button>
       </form>
@@ -40,7 +40,7 @@
         <span class="pill">{{ release.channel }}</span>
         {% if release.released_at %}<span class="muted">{{ release.released_at }}</span>{% endif %}
       </div>
-      <form method="post" action="/admin/releases/{{ release.id }}/delete" class="inline" onsubmit="return confirm('Delete release {{ release.version }}?')">
+      <form method="post" action="/admin/releases/{{ release.id }}/delete" class="inline" data-confirm="Delete release {{ release.version }}?">
         <input type="hidden" name="_csrf" value="{{ csrf_token }}">
         <button class="btn btn-sm btn-warn" type="submit">Remove release</button>
       </form>
@@ -60,7 +60,7 @@
           <td class="url-cell"><a href="{{ dl.url }}" target="_blank" rel="noopener">{{ dl.url }}</a></td>
           <td class="muted nowrap">{{ dl.source }}</td>
           <td class="actions">
-            <form method="post" action="/admin/downloads/{{ dl.id }}/delete" class="inline" onsubmit="return confirm('Delete this download?')">
+            <form method="post" action="/admin/downloads/{{ dl.id }}/delete" class="inline" data-confirm="Delete this download?">
               <input type="hidden" name="_csrf" value="{{ csrf_token }}">
               <button class="btn btn-sm btn-danger" type="submit" title="Remove download">×</button>
             </form>

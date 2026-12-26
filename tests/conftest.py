@@ -28,6 +28,18 @@ def _schema():
     create_all()
 
 
+@pytest.fixture(autouse=True, scope="module")
+def _default_policy(_schema):
+    """Settings saved by one test module must not affect the next one."""
+    from app.db import GlobalPolicy, session_factory
+
+    with session_factory() as db:
+        row = db.get(GlobalPolicy, 1)
+        if row is not None:
+            db.delete(row)
+            db.commit()
+
+
 def pytest_addoption(parser):
     parser.addoption(
         "--run-integration",
