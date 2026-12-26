@@ -18,6 +18,7 @@ if "NKS_WDC_CATALOG_STATE_DIR" not in os.environ or "PYTEST_XDIST_WORKER" in os.
     # Don't spin up the APScheduler during tests — it logs noise and
     # keeps a background thread alive past the TestClient lifespan.
     os.environ.setdefault("NKS_WDC_DISABLE_SCHEDULER", "1")
+    os.environ.setdefault("NKS_WDC_BCRYPT_ROUNDS", "10")
 
 
 @pytest.fixture(autouse=True, scope="session")
@@ -28,16 +29,25 @@ def _schema():
     create_all()
 
 
+@pytest.fixture(autouse=True, scope="session")
+def _cheap_password_hashes():
+    """Production refuses fewer than 10 rounds; tests hash hundreds of them."""
+    from app import auth, pats
+
+    auth.BCRYPT_ROUNDS = pats.BCRYPT_ROUNDS = 4
+
+
 @pytest.fixture(autouse=True, scope="module")
-def _default_policy(_schema):
-    """Settings saved by one test module must not affect the next one."""
-    from app.db import GlobalPolicy, session_factory
+def _clean_global_state(_schema):
+    """Settings and job history of one test module must not affect the next."""
+    from sqlalchemy import delete
+
+    from app.db import GlobalPolicy, SchedulerRun, session_factory
 
     with session_factory() as db:
-        row = db.get(GlobalPolicy, 1)
-        if row is not None:
-            db.delete(row)
-            db.commit()
+        db.execute(delete(GlobalPolicy))
+        db.execute(delete(SchedulerRun))
+        db.commit()
 
 
 def pytest_addoption(parser):

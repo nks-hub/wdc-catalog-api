@@ -13,7 +13,7 @@ def _bootstrap_db():
     from fastapi.testclient import TestClient
     from app.main import app
 
-    with TestClient(app):
+    with TestClient(app, client=("127.0.0.1", 50000)):
         yield
 
 
@@ -94,7 +94,7 @@ def test_metrics_endpoint_exposes_counter(monkeypatch):
         )
         db.commit()
 
-    with TestClient(app) as c:
+    with TestClient(app, client=("127.0.0.1", 50000)) as c:
         r = c.get("/metrics")
         assert r.status_code == 200
         assert "nks_wdc_security_events_total" in r.text

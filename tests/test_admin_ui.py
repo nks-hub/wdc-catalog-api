@@ -19,7 +19,7 @@ from app.main import app
 def admin_client() -> TestClient:
     """Authenticated client — logs in once at module load and keeps the
     session cookie on the client for every subsequent GET."""
-    with TestClient(app) as c:
+    with TestClient(app, client=("127.0.0.1", 50000)) as c:
         # Bootstrap user in DEV mode is admin/admin.
         c.get("/login")
         csrf = c.cookies.get("nks_wdc_csrf") or ""
@@ -231,7 +231,7 @@ def test_first_visit_csrf_bootstrap_lets_login_succeed() -> None:
     random token while the template had already rendered with an empty
     ``csrf_token`` placeholder, guaranteeing first-POST 403.
     """
-    with TestClient(app) as c:
+    with TestClient(app, client=("127.0.0.1", 50000)) as c:
         r = c.get("/login")
         assert r.status_code == 200
         form_csrf_match = (

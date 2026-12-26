@@ -12,6 +12,7 @@ from importlib import reload
 
 import pytest
 from fastapi.testclient import TestClient
+from starlette.datastructures import Headers
 
 from app import ratelimit as _ratelimit
 from app.main import app
@@ -19,7 +20,7 @@ from app.main import app
 
 @pytest.fixture(scope="module")
 def client() -> TestClient:
-    with TestClient(app) as c:
+    with TestClient(app, client=("127.0.0.1", 50000)) as c:
         yield c
 
 
@@ -28,7 +29,9 @@ def client() -> TestClient:
 # ──────────────────────────────────────────────────────────────────────
 
 
-def test_metrics_open_when_token_unset(client: TestClient, monkeypatch) -> None:
+def test_metrics_open_to_local_clients_when_token_unset(
+    client: TestClient, monkeypatch
+) -> None:
     monkeypatch.delenv("NKS_WDC_METRICS_TOKEN", raising=False)
     r = client.get("/metrics")
     assert r.status_code == 200
@@ -119,7 +122,7 @@ def test_client_ip_ignores_xff_when_no_trust_configured(monkeypatch) -> None:
 
     class _FakeReq:
         def __init__(self) -> None:
-            self.headers = {"x-forwarded-for": "9.9.9.9, 10.0.0.1"}
+            self.headers = Headers({"x-forwarded-for": "9.9.9.9, 10.0.0.1"})
             self.client = type("C", (), {"host": "127.0.0.1"})()
 
     # With no trust, XFF is ignored and socket peer wins.
@@ -132,7 +135,7 @@ def test_client_ip_trusts_xff_from_allowlisted_proxy(monkeypatch) -> None:
 
     class _FakeReq:
         def __init__(self) -> None:
-            self.headers = {"x-forwarded-for": "9.9.9.9, 10.0.0.1"}
+            self.headers = Headers({"x-forwarded-for": "9.9.9.9, 127.0.0.1"})
             self.client = type("C", (), {"host": "127.0.0.1"})()
 
     # Proxy in the allowlist → first XFF hop is the real client.

@@ -14,7 +14,7 @@ multiple workers or replicas.
 
 Set NKS_WDC_TRUSTED_PROXIES to a comma-separated list of proxy CIDRs (or
 the literal string ``*``) to trust ``X-Forwarded-For`` and derive the
-client IP from the *first* hop. Without this env every request behind a
+client IP from it: the last address that is not itself a trusted proxy. Without this env every request behind a
 proxy looks like one IP → a single noisy client would DoS the shared
 rate-limit budget for everyone.
 """
@@ -74,12 +74,37 @@ def client_ip(request: Request) -> str:
     untrusted clients are ignored.
     """
     peer = request.client.host if request.client else None
-    if _peer_is_trusted(peer):
-        xff = request.headers.get("x-forwarded-for")
-        if xff:
-            # First hop in XFF is the original client (per RFC 7239).
-            return xff.split(",")[0].strip() or peer or "0.0.0.0"
-    return peer or "0.0.0.0"
+    if not _peer_is_trusted(peer):
+        return peer or "0.0.0.0"
+    hops = [
+        hop.strip()
+        for header in request.headers.getlist("x-forwarded-for")
+        for hop in header.split(",")
+    ]
+    # Every proxy appends the address it saw, so only the entries added by
+    # trusted proxies, read from the right, are reliable. Anything further left
+    # may have been sent by the client itself.
+    client = peer
+    for hop in reversed(hops):
+        try:
+            ipaddress.ip_address(hop)
+        except ValueError:
+            break
+        client = hop
+        if not _peer_is_trusted(hop):
+            break
+    return client or "0.0.0.0"
+
+
+def is_local_client(request: Request) -> bool:
+    """True when the request surely comes from loopback or a private network."""
+    peer = request.client.host if request.client else None
+    if "x-forwarded-for" in request.headers and not _peer_is_trusted(peer):
+        return False
+    try:
+        return ipaddress.ip_address(client_ip(request)).is_private
+    except ValueError:
+        return False
 
 
 def _ratelimit_key(request: Request) -> str:

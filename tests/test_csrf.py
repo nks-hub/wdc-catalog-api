@@ -10,7 +10,7 @@ from app.main import app
 
 @pytest.fixture(scope="module")
 def client() -> TestClient:
-    with TestClient(app) as c:
+    with TestClient(app, client=("127.0.0.1", 50000)) as c:
         yield c
 
 
@@ -71,7 +71,7 @@ def test_admin_post_with_matching_csrf_succeeds(client: TestClient):
 
 def test_login_requires_csrf(client: TestClient):
     # Fresh client to drop all cookies so we can test the initial flow
-    with TestClient(app) as fresh:
+    with TestClient(app, client=("127.0.0.1", 50000)) as fresh:
         r = fresh.post(
             "/login",
             data={"username": "admin", "password": "admin"},

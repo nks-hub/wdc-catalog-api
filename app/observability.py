@@ -18,6 +18,7 @@ Metrics exposed at ``/metrics`` (Prometheus text format):
 
 from __future__ import annotations
 
+import hmac
 import logging
 import os
 import time
@@ -27,6 +28,8 @@ from contextvars import ContextVar
 from fastapi import FastAPI, Request
 from fastapi.responses import Response
 from prometheus_client import CONTENT_TYPE_LATEST, Counter, Histogram, generate_latest
+
+from .ratelimit import is_local_client
 
 try:
     # python-json-logger >= 3.0 moved the module.
@@ -186,14 +189,17 @@ async def request_context_middleware(request: Request, call_next) -> Response:
     """Set request_id + collect metrics for every request."""
     req_id = request.headers.get(REQUEST_ID_HEADER) or uuid.uuid4().hex[:16]
     token = request_id_var.set(req_id)
-    route = _route_template(request)
     start = time.monotonic()
     try:
         response: Response = await call_next(request)
     except Exception:
-        HTTP_REQUESTS.labels(method=request.method, status="500", route=route).inc()
+        HTTP_REQUESTS.labels(
+            method=request.method, status="500", route=_route_template(request)
+        ).inc()
         raise
     finally:
+        # The router fills in scope["route"], so it is only known by now.
+        route = _route_template(request)
         HTTP_DURATION.labels(method=request.method, route=route).observe(
             time.monotonic() - start
         )
@@ -209,12 +215,12 @@ async def request_context_middleware(request: Request, call_next) -> Response:
 
 def _route_template(request: Request) -> str:
     """Return the matched route template (``/api/v1/devices/{id}``) so
-    metric cardinality stays bounded. Falls back to the raw path if no
-    route matched (404 cases)."""
+    metric cardinality stays bounded. Requests that matched no route share
+    one label, or every scanner probe would add a time series."""
     route = request.scope.get("route")
     if route is not None and hasattr(route, "path"):
         return route.path
-    return request.url.path
+    return "unmatched"
 
 
 # ── /metrics endpoint ──────────────────────────────────────────────────
@@ -223,16 +229,19 @@ def _route_template(request: Request) -> str:
 def metrics_endpoint(request: Request) -> Response:
     """Prometheus scrape endpoint.
 
-    When ``NKS_WDC_METRICS_TOKEN`` is set, callers must present it as a
-    bearer token; scraping without the header returns 401. Unset (dev /
-    trusted-network) means the endpoint is open, preserving backward
-    compatibility.
+    With ``NKS_WDC_METRICS_TOKEN`` set, callers must send it as a bearer
+    token (401 otherwise). Without it only loopback and private-network
+    clients get an answer; everybody else gets 404.
     """
     expected = os.environ.get("NKS_WDC_METRICS_TOKEN")
     if expected:
-        auth = request.headers.get("authorization", "")
-        if not auth.startswith("Bearer ") or auth[7:] != expected:
+        sent = request.headers.get("authorization", "")
+        if not hmac.compare_digest(
+            sent.encode("utf-8"), f"Bearer {expected}".encode("utf-8")
+        ):
             return Response(status_code=401)
+    elif not is_local_client(request):
+        return Response(status_code=404)
     return Response(
         content=generate_latest(),
         media_type=CONTENT_TYPE_LATEST,
