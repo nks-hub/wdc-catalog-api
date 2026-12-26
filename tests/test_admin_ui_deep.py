@@ -18,7 +18,7 @@ from app.main import app
 def deep_client() -> TestClient:
     """Authenticated client reused across every deep-page test.
 
-    Triggers one GET /admin after login so ``_admin_account`` auto-
+    Triggers one GET /admin after login so ``ensure_paired_account`` auto-
     provisions the ``admin@admin.local`` Account row that the tests
     below assume exists.
     """
@@ -73,7 +73,7 @@ def test_snapshot_detail_renders(deep_client: TestClient) -> None:
     """``/admin/devices/{id}/snapshots/{sid}`` must render the payload
     JSON + HEAD diff section when a snapshot exists."""
     # Work with the admin's own account which auto-provisions on first
-    # admin-UI access (see _admin_account in admin_ui.py). We can't
+    # admin-UI access (see ensure_paired_account in identity.py). We can't
     # easily bootstrap a device via its API there, so instead visit the
     # admin snapshots page — it still 200s even on empty state, but
     # exercise a real snapshot via the backend path.

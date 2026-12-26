@@ -342,7 +342,9 @@ def test_heartbeat_changes_only_last_seen(client: TestClient, auth_token: str) -
     r = client.post("/api/v1/devices/heartbeat-dev/heartbeat", headers=auth)
     assert r.status_code == 200, r.text
 
-    assert client.get("/api/v1/sync/config/heartbeat-dev", headers=auth).json() == before
+    assert (
+        client.get("/api/v1/sync/config/heartbeat-dev", headers=auth).json() == before
+    )
     assert before["payload"] == payload
     devices = client.get("/api/v1/devices", headers=auth).json()["items"]
     device = next(d for d in devices if d["device_id"] == "heartbeat-dev")

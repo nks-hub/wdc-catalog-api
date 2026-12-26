@@ -41,7 +41,7 @@ def admin_account_with_totp():
         boot.post(
             "/login", data={"username": "admin", "password": "admin", "_csrf": csrf}
         )
-        boot.get("/admin/account")  # triggers _admin_account provisioning
+        boot.get("/admin/account")  # triggers ensure_paired_account provisioning
 
     with session_factory() as db:
         acct = db.scalar(_sel(Account).where(Account.email == "admin@admin.local"))

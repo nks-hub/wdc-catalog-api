@@ -8,6 +8,7 @@ admin panel relies on.
 from __future__ import annotations
 
 import base64
+import logging
 import urllib.parse
 from typing import Annotated
 
@@ -29,10 +30,18 @@ from .auth import (
 from .cookies import cookie_secure
 from .csrf import require_csrf
 from .db import Account, User, get_session
+from .identity import (
+    SSOAccessDenied,
+    can_use_admin_ui,
+    paired_account,
+    sso_account,
+    sso_user,
+)
 from .ratelimit import limiter
 from .templating import base_context, templates
 
 
+log = logging.getLogger(__name__)
 router = APIRouter(include_in_schema=False)
 
 
@@ -71,25 +80,6 @@ def _read_pending(cookie: str | None) -> str | None:
         )
     except (BadSignature, SignatureExpired, ValueError, UnicodeDecodeError):
         return None
-
-
-def _paired_account(db: Session, username: str) -> Account | None:
-    """Return the Account row that backs this admin-UI username.
-
-    F91.17: mirrors ``admin_ui._admin_account`` lookup order. Prefers the
-    SSO-provisioned real-email row over the legacy ``{username}@admin.local``
-    placeholder so both admin-panel and WDC-desktop flows land on the
-    same Account.
-    """
-    legacy_email = f"{username}@admin.local"
-    acct = db.scalar(
-        select(Account)
-        .where(Account.email.like(f"{username}@%"))
-        .where(Account.email != legacy_email)
-    )
-    if acct is not None:
-        return acct
-    return db.scalar(select(Account).where(Account.email == legacy_email))
 
 
 # --- routes -------------------------------------------------------------
@@ -136,7 +126,7 @@ def login_submit(
 
     # Password was right. If the paired account has 2FA enabled, defer
     # session issuance until the code is verified on /login/2fa.
-    acct = _paired_account(db, user.username)
+    acct = paired_account(db, user.username)
     if acct is not None and acct.totp_enabled and acct.totp_secret:
         pending = _issue_pending(user.username)
         response = RedirectResponse("/login/2fa", status_code=status.HTTP_303_SEE_OTHER)
@@ -199,7 +189,7 @@ def login_2fa_submit(
         return RedirectResponse("/login", status_code=status.HTTP_303_SEE_OTHER)
 
     user = db.scalar(select(User).where(User.username == username))
-    acct = _paired_account(db, username) if user else None
+    acct = paired_account(db, username) if user else None
     if user is None or acct is None or not acct.totp_enabled or not acct.totp_secret:
         # Shouldn't happen via normal flow, but fail safe rather than
         # minting a session if the account state drifted.
@@ -339,177 +329,79 @@ def auth_sso_callback(
     sso_state: Annotated[str | None, Cookie(alias="nks_wdc_sso_state")] = None,
     db: Session = Depends(get_session),
 ):
-    """IdP redirect handler — exchange code, upsert local User, mint
-    session, redirect to /admin. Local TOTP is bypassed (SSO is
-    MFA-backed upstream)."""
+    """IdP redirect handler: exchange the code, then either hand a JWT to the
+    desktop app or open an admin session. Local TOTP is not asked for, the
+    IdP enforces its own second factor."""
     from fastapi import HTTPException
-
-    import bcrypt as _bcrypt
-    import re as _re
-    import secrets as _secrets
 
     from . import audit as _audit
     from . import sso as _sso
+    from .devices import create_token
 
     if not _sso.sso_enabled():
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Not Found")
 
-    if error or not code or not state:
-        # Authentik reported an error (consent denied, invalid request,
-        # etc.) — redirect back to login with a generic flash rather
-        # than leaking IdP-side detail to the user.
-        return RedirectResponse(
-            "/login?error=sso_failed", status_code=status.HTTP_303_SEE_OTHER
+    def _to_login(reason: str) -> RedirectResponse:
+        response = RedirectResponse(
+            f"/login?error={reason}", status_code=status.HTTP_303_SEE_OTHER
         )
-
-    try:
-        claims, return_to = _sso.exchange_code(request, code, state, sso_state)
-    except _sso.SSOError:
-        return RedirectResponse(
-            "/login?error=sso_failed", status_code=status.HTTP_303_SEE_OTHER
-        )
-
-    # Map email → local username (lowercase, sanitized local-part).
-    local = claims.email.split("@", 1)[0]
-    username = _re.sub(r"[^a-zA-Z0-9_.-]+", "", local).lower() or "sso-user"
-
-    # Upsert User. SSO users get an unusable bcrypt hash so local
-    # password login is disabled for them.
-    user = db.scalar(select(User).where(User.username == username))
-    created = False
-    if user is None:
-        unusable = _bcrypt.hashpw(
-            _secrets.token_urlsafe(32).encode(), _bcrypt.gensalt(rounds=4)
-        ).decode("ascii")
-        user = User(username=username, password_hash=unusable)
-        db.add(user)
-        db.flush()
-        created = True
-
-    # Mirror admin role on the paired Account so the admin-UI's
-    # existing role gates work. If the paired account doesn't exist
-    # yet, it'll be provisioned on first admin hit — we set the role
-    # there, via the Account.role field.
-    acct = _paired_account(db, username)
-    role = "admin" if _sso.is_admin_group(claims.groups) else "readonly"
-    if acct is not None and acct.role != role:
-        acct.role = role
-
-    # Audit — new action ``login.sso`` (on the security allowlist so
-    # the Prometheus counter picks it up).
-    try:
-        _audit.emit(
-            db,
-            request=request,
-            actor=None,
-            action="login.sso",
-            resource_type="user",
-            resource_id=str(user.id),
-            detail={
-                "email": claims.email,
-                "groups": claims.groups,
-                "issuer": _sso.authority(),
-                "created": created,
-                "role": role,
-            },
-        )
-    except Exception:  # noqa: BLE001 — audit failure must not block login
-        pass
-
-    db.commit()
-
-    token = issue_session(user.username, request=request, db=db)
-
-    # F83/F91.9/F91.13: desktop app callback — WDC stores the token and
-    # calls /api/v1/auth/me + /api/v1/devices, both of which require a
-    # JWT bound to an Account row. We provision the Account keyed by the
-    # REAL SSO email (claims.email) — not the synthetic
-    # `{username}@admin.local` the admin UI uses — so `/auth/me` returns
-    # the user's actual identity and the UI can show
-    # "Signed in as user@nks-hub.cz" instead of "user@admin.local".
-    # Catalog is a redirector around Authentik; the Account is a thin
-    # local projection of the SSO identity for /devices + /auth/me.
-    if return_to == "wdc://auth-callback":
-        import datetime as _dt
-        import logging as _logging
-        from .auth import hash_password as _hash_pw
-        from .devices import create_token as _mint_jwt
-
-        _log_wdc = _logging.getLogger("app.sso.wdc")
-
-        sso_email = (claims.email or "").strip().lower()
-        _log_wdc.info(
-            "WDC SSO callback: claims.email=%r groups=%r return_to=%r",
-            claims.email,
-            claims.groups,
-            return_to,
-        )
-        if not sso_email:
-            _log_wdc.warning("WDC SSO: missing email claim — rejecting")
-            return RedirectResponse(
-                "/login?error=sso_failed", status_code=status.HTTP_303_SEE_OTHER
-            )
-
-        try:
-            acct = db.scalar(select(Account).where(Account.email == sso_email))
-            if acct is None:
-                acct = Account(
-                    email=sso_email,
-                    password_hash=_hash_pw(_secrets.token_urlsafe(32)),
-                    role=("admin" if _sso.is_admin_group(claims.groups) else "user"),
-                )
-                db.add(acct)
-                db.flush()
-                _log_wdc.info(
-                    "WDC SSO: provisioned new Account id=%s email=%s",
-                    acct.id,
-                    acct.email,
-                )
-            else:
-                # Mirror the IdP groups authoritatively — earlier we
-                # fell back to `acct.role` when the user wasn't in the
-                # admin group, which meant an off-boarded admin kept
-                # the role forever (every fresh SSO login left the row
-                # at admin because we never demoted). Now: in admin group
-                # → admin, otherwise → user. Operators who need a
-                # non-IdP-mirrored role must manage it outside of SSO.
-                desired_role = "admin" if _sso.is_admin_group(claims.groups) else "user"
-                if acct.role != desired_role:
-                    acct.role = desired_role
-                _log_wdc.info(
-                    "WDC SSO: reusing Account id=%s email=%s role=%s",
-                    acct.id,
-                    acct.email,
-                    acct.role,
-                )
-            acct.last_login_at = _dt.datetime.now(_dt.timezone.utc)
-            db.commit()
-
-            wdc_jwt = _mint_jwt(
-                acct.id,
-                acct.email,
-                token_version=getattr(acct, "token_version", 1) or 1,
-            )
-            _log_wdc.info(
-                "WDC SSO: minted JWT len=%d for account_id=%s", len(wdc_jwt), acct.id
-            )
-        except Exception as e:
-            # Any DB / JWT failure would otherwise bubble as a 500 and WDC
-            # sees no wdc:// redirect at all. Logging + fallback keeps the
-            # failure visible instead of silent.
-            _log_wdc.exception("WDC SSO: provision/mint failed: %s", e)
-            return RedirectResponse(
-                "/login?error=sso_failed", status_code=status.HTTP_303_SEE_OTHER
-            )
-
-        deep_link = f"wdc://auth-callback?token={urllib.parse.quote(wdc_jwt, safe='')}"
-        _log_wdc.info(
-            "WDC SSO: redirecting to deep-link (token in URL, len=%d)", len(wdc_jwt)
-        )
-        response = RedirectResponse(deep_link, status_code=status.HTTP_303_SEE_OTHER)
         _sso.clear_state_cookie(response, secure=request.url.scheme == "https")
         return response
 
+    if error or not code or not state:
+        return _to_login("sso_failed")
+    try:
+        claims, return_to = _sso.exchange_code(request, code, state, sso_state)
+    except _sso.SSOError as exc:
+        log.warning("SSO login failed: %s", exc)
+        return _to_login("sso_failed")
+
+    is_admin = _sso.is_admin_group(claims.groups)
+    desktop = return_to == "wdc://auth-callback"
+    if not desktop and not is_admin:
+        known = db.scalar(select(Account).where(Account.email == claims.email))
+        if known is None:
+            log.warning("SSO login refused: no admin group and no account")
+            return _to_login("sso_forbidden")
+    try:
+        acct = sso_account(db, claims.email, is_admin=is_admin)
+    except SSOAccessDenied as exc:
+        log.warning("SSO login refused: %s", exc)
+        return _to_login("sso_forbidden")
+
+    _audit.emit(
+        db,
+        request=request,
+        actor=acct,
+        action="login.sso",
+        resource_type="account",
+        resource_id=str(acct.id),
+        detail={
+            "email": claims.email,
+            "groups": claims.groups,
+            "issuer": _sso.authority(),
+            "role": acct.role,
+            "target": "desktop" if desktop else "admin",
+        },
+    )
+
+    if desktop:
+        jwt = create_token(acct.id, acct.email, token_version=acct.token_version)
+        db.commit()
+        response = RedirectResponse(
+            f"wdc://auth-callback?token={urllib.parse.quote(jwt, safe='')}",
+            status_code=status.HTTP_303_SEE_OTHER,
+        )
+        _sso.clear_state_cookie(response, secure=request.url.scheme == "https")
+        return response
+
+    if not can_use_admin_ui(acct):
+        db.commit()
+        return _to_login("sso_forbidden")
+
+    user = sso_user(db, acct)
+    token = issue_session(user.username, request=request, db=db)
+    db.commit()
     safe_return = return_to if return_to.startswith("/admin") else "/admin"
     response = RedirectResponse(safe_return, status_code=status.HTTP_303_SEE_OTHER)
     response.set_cookie(

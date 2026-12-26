@@ -194,6 +194,12 @@ class User(Base):
     password_hash: Mapped[str] = mapped_column(String(128))
     created_at: Mapped[datetime] = mapped_column(DateTime, default=_utc_now)
     last_login_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # Set by ``identity.sso_user``; see app/identity.py for the pairing rules.
+    account_id: Mapped[int | None] = mapped_column(
+        Integer,
+        ForeignKey("accounts.id", ondelete="SET NULL"),
+        nullable=True,
+    )
 
 
 class Account(Base):
@@ -225,6 +231,8 @@ class Account(Base):
     totp_secret: Mapped[str | None] = mapped_column(String(64), nullable=True)
     totp_recovery_hashes: Mapped[str | None] = mapped_column(Text, nullable=True)
     totp_enabled_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    # First login through SSO; from then on the local password is unknown.
+    sso_linked_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
 
 class IdempotencyRecord(Base):

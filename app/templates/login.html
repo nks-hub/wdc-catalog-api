@@ -20,6 +20,9 @@
       {% if error %}
         <div class="flash flash-error">{{ error }}</div>
       {% endif %}
+      {% if request.query_params.get('error') == 'sso_forbidden' %}
+        <div class="flash flash-error">This account has no access to the admin panel. Ask an administrator.</div>
+      {% endif %}
       {% if request.query_params.get('error') == 'sso_failed' %}
         <div class="flash flash-error">SSO sign-in failed. Try again or use a local account below.</div>
       {% endif %}

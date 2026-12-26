@@ -27,6 +27,7 @@ from .cookies import cookie_secure
 from .csrf import require_csrf
 from .db import _engine, get_session
 from .generators import GENERATORS, run_generator
+from .identity import can_use_admin_ui, ensure_paired_account, get_user, paired_account
 from .service import (
     add_download,
     add_release,
@@ -280,7 +281,7 @@ def admin_create_app(
         )
     except ValueError as exc:
         return _redirect("/admin/new", "error", str(exc))
-    acct = _admin_account(db, username)
+    acct = ensure_paired_account(db, username)
     _audit.emit(
         db,
         request=request,
@@ -390,7 +391,7 @@ def admin_save_app(
         if (before_snapshot or {}).get(k) != after_snapshot[k]
     }
     if changed:
-        acct = _admin_account(db, username)
+        acct = ensure_paired_account(db, username)
         _audit.emit(
             db,
             request=request,
@@ -415,7 +416,7 @@ def admin_delete_app(
     before = get_app(db, app_id)
     display_name = before.display_name if before is not None else None
     svc_delete_app(db, app_id)
-    acct = _admin_account(db, username)
+    acct = ensure_paired_account(db, username)
     _audit.emit(
         db,
         request=request,
@@ -449,7 +450,7 @@ def admin_add_release(
     )
     if not rel:
         raise HTTPException(status.HTTP_404_NOT_FOUND, f"Unknown app '{app_id}'")
-    acct = _admin_account(db, username)
+    acct = ensure_paired_account(db, username)
     _audit.emit(
         db,
         request=request,
@@ -479,7 +480,7 @@ def admin_delete_release(
     version = rel.version if rel else None
     channel = rel.channel if rel else None
     delete_release(db, release_id)
-    acct = _admin_account(db, username)
+    acct = ensure_paired_account(db, username)
     _audit.emit(
         db,
         request=request,
@@ -523,7 +524,7 @@ def admin_add_download(
         archive_type=archive_type,
         source=source,
     )
-    acct = _admin_account(db, username)
+    acct = ensure_paired_account(db, username)
     _audit.emit(
         db,
         request=request,
@@ -570,7 +571,7 @@ def admin_delete_download(
             "url": dl.url,
         }
     delete_download(db, download_id)
-    acct = _admin_account(db, username)
+    acct = ensure_paired_account(db, username)
     _audit.emit(
         db,
         request=request,
@@ -618,7 +619,7 @@ def admin_auto_generate(
     # manual click does not).
     inserted = apply_generated_releases(db, app_id, releases, heal_dead_urls=True)
 
-    acct = _admin_account(db, username)
+    acct = ensure_paired_account(db, username)
     _audit.emit(
         db,
         request=request,
@@ -645,55 +646,6 @@ def admin_auto_generate(
 # existing service layer without duplicating it, these routes resolve
 # the session username back to an ``Account`` row and call the same
 # helpers the JSON endpoints use.
-
-
-def _admin_account(db: Session, username: str):
-    """Resolve the admin's Account row (not just User) for role-gated ops.
-
-    F91.17: unify admin-UI identity with WDC SSO identity. Previously
-    this always paired the User to a placeholder Account at
-    ``{username}@admin.local``, even when the SSO callback had already
-    provisioned a real-email Account (e.g. ``lury@lury.cz``). The split
-    produced two Account rows for the same human and hid WDC-desktop
-    device pushes from the admin panel.
-
-    Lookup order now:
-      1. Non-legacy Account whose email starts with ``{username}@`` and
-         isn't ``@admin.local`` — that's the SSO-provisioned, real-email
-         row. Preferred: it owns DeviceConfig pushes + is stable across
-         sessions.
-      2. Legacy ``{username}@admin.local`` — preserved for the bootstrap
-         ``admin`` user who has no SSO email, and for any historical
-         row not yet migrated to SSO.
-      3. Create ``{username}@admin.local`` on first call.
-    """
-    from sqlalchemy import select as _sel
-
-    from .db import Account
-    from .auth import hash_password
-
-    legacy_email = f"{username}@admin.local"
-    # 1) SSO-provisioned real-email account (stable identity)
-    acct = db.scalar(
-        _sel(Account)
-        .where(Account.email.like(f"{username}@%"))
-        .where(Account.email != legacy_email)
-    )
-    if acct is not None:
-        return acct
-    # 2) legacy @admin.local row, if present
-    acct = db.scalar(_sel(Account).where(Account.email == legacy_email))
-    if acct is not None:
-        return acct
-    # 3) provision legacy row for bootstrap users that never went through SSO
-    acct = Account(
-        email=legacy_email,
-        password_hash=hash_password("unused-session-only"),
-        role="owner",
-    )
-    db.add(acct)
-    db.flush()
-    return acct
 
 
 def _audit_filter_stmt(
@@ -768,6 +720,14 @@ def current_user_with_2fa_gate(
     not on the setup allowlist is bounced to the account page so the
     admin is forced to pair an authenticator before continuing.
     """
+    acct = paired_account(db, username)
+    if get_user(db, username) is None or (acct and not can_use_admin_ui(acct)):
+        raise HTTPException(
+            status_code=status.HTTP_302_FOUND,
+            detail="Not authenticated",
+            headers={"Location": "/login"},
+        )
+
     path = request.url.path
     if path in _TOTP_GATE_ALLOWLIST_EXACT:
         return username
@@ -780,7 +740,7 @@ def current_user_with_2fa_gate(
     if policy is None or not policy.require_2fa_for_admins:
         return username
 
-    acct = _admin_account(db, username)
+    acct = ensure_paired_account(db, username)
     if acct.totp_enabled and acct.totp_secret:
         return username
 
@@ -807,7 +767,7 @@ def admin_dashboard(
     from .admin_stats import build_overview
     from .db import AuditEvent
 
-    _admin_account(db, username)
+    ensure_paired_account(db, username)
     stats = build_overview(db)  # reuses the cached aggregate
 
     # Recent audit events — 10 most recent, rendered compact under the
@@ -1355,7 +1315,7 @@ def admin_revoke_tokens(
     previous = acct.token_version or 1
     acct.token_version = previous + 1
 
-    actor = _admin_account(db, username)
+    actor = ensure_paired_account(db, username)
     _audit.emit(
         db,
         request=request,
@@ -1545,7 +1505,7 @@ def admin_audit(
     # reapplies the named filter in a single click.
     from .db import SavedAuditQuery as _SavedQ
 
-    acct = _admin_account(db, username)
+    acct = ensure_paired_account(db, username)
     saved_rows = db.scalars(
         _sel(_SavedQ).where(_SavedQ.account_id == acct.id).order_by(_SavedQ.name.asc())
     ).all()
@@ -1626,7 +1586,7 @@ def admin_audit_save(
     if not clean_name:
         return _redirect("/admin/audit", "error", "Name is required")
 
-    acct = _admin_account(db, username)
+    acct = ensure_paired_account(db, username)
     try:
         actor_id_int: int | None = int(actor_id) if (actor_id or "").strip() else None
     except ValueError:
@@ -1683,7 +1643,7 @@ def admin_audit_saved_delete(
 
     from .db import SavedAuditQuery
 
-    acct = _admin_account(db, username)
+    acct = ensure_paired_account(db, username)
     row = db.scalar(
         _sel(SavedAuditQuery).where(
             SavedAuditQuery.id == saved_id,
@@ -1791,7 +1751,7 @@ def admin_retention_page(
 
     from .db import DeviceConfig, SnapshotRetentionPolicy
 
-    acct = _admin_account(db, username)
+    acct = ensure_paired_account(db, username)
     row = db.scalar(
         _sel(SnapshotRetentionPolicy).where(
             SnapshotRetentionPolicy.account_id == acct.id,
@@ -1890,7 +1850,7 @@ def admin_add_device_retention(
     from .db import DeviceConfig, SnapshotRetentionPolicy
     from .device_ids import normalize_device_id
 
-    acct = _admin_account(db, username)
+    acct = ensure_paired_account(db, username)
     dev_id = normalize_device_id(device_id)
     dev = db.get(DeviceConfig, dev_id)
     if dev is None or dev.user_id != acct.id:
@@ -1950,7 +1910,7 @@ def admin_delete_device_retention(
     from .db import SnapshotRetentionPolicy
     from .device_ids import normalize_device_id
 
-    acct = _admin_account(db, username)
+    acct = ensure_paired_account(db, username)
     dev_id = normalize_device_id(device_id)
     row = db.scalar(
         _sel(SnapshotRetentionPolicy).where(
@@ -1992,7 +1952,7 @@ def admin_set_retention_policy(
     from . import audit as _audit
     from .db import SnapshotRetentionPolicy
 
-    acct = _admin_account(db, username)
+    acct = ensure_paired_account(db, username)
     row = db.scalar(
         _sel(SnapshotRetentionPolicy).where(
             SnapshotRetentionPolicy.account_id == acct.id,
@@ -2063,7 +2023,7 @@ def admin_retention_run_now(
         f"webhook_deliveries_purged={summary.get('webhook_deliveries_purged', 0)}, "
         f"admin_sessions_auto_revoked={summary.get('admin_sessions_auto_revoked', 0)}"
     )
-    acct = _admin_account(db, username)
+    acct = ensure_paired_account(db, username)
     _audit.emit(
         db,
         request=request,
@@ -2089,7 +2049,7 @@ def admin_devices_list(
 
     from .db import DeviceConfig, count_query
 
-    acct = _admin_account(db, username)
+    acct = ensure_paired_account(db, username)
     # F91.16: admins see every account's devices — multi-tenant view so
     # WDC desktop pushes (which land under the SSO email's Account row,
     # e.g. lury@lury.cz) are visible alongside the admin-panel's paired
@@ -2165,7 +2125,7 @@ def admin_device_snapshots(
     from . import snapshots as _snap
     from .device_ids import normalize_device_id
 
-    acct = _admin_account(db, username)
+    acct = ensure_paired_account(db, username)
     dev_id = normalize_device_id(device_id)
     rows, total = _snap.list_snapshots(
         db,
@@ -2230,7 +2190,7 @@ def admin_restore_snapshot(
     from .db import DeviceSnapshot
     from .device_ids import normalize_device_id
 
-    acct = _admin_account(db, username)
+    acct = ensure_paired_account(db, username)
     dev_id = normalize_device_id(device_id)
     target = db.get(DeviceSnapshot, snapshot_id)
     if target is None or target.device_id != dev_id or target.account_id != acct.id:
@@ -2288,7 +2248,7 @@ def admin_snapshot_detail(
     from .db import DeviceSnapshot
     from .device_ids import normalize_device_id
 
-    acct = _admin_account(db, username)
+    acct = ensure_paired_account(db, username)
     dev_id = normalize_device_id(device_id)
     snap = db.get(DeviceSnapshot, snapshot_id)
     if snap is None or snap.device_id != dev_id or snap.account_id != acct.id:
@@ -2519,7 +2479,7 @@ def admin_save_settings(
         k: {"from": before[k], "to": after[k]} for k in after if before[k] != after[k]
     }
     if changed:
-        acct = _admin_account(db, username)
+        acct = ensure_paired_account(db, username)
         _audit.emit(
             db,
             request=request,
@@ -2666,7 +2626,7 @@ def admin_device_import_form(
 ) -> HTMLResponse:
     from .device_ids import normalize_device_id
 
-    acct = _admin_account(db, username)
+    acct = ensure_paired_account(db, username)
     dev_id = normalize_device_id(device_id)
     # Ensure the device belongs to the admin's account — otherwise 404.
     from .db import DeviceConfig
@@ -2696,7 +2656,7 @@ def admin_device_import(
     from .db import DeviceConfig
     from .device_ids import normalize_device_id
 
-    acct = _admin_account(db, username)
+    acct = ensure_paired_account(db, username)
     dev_id = normalize_device_id(device_id)
     dev = db.get(DeviceConfig, dev_id)
     if dev is None or dev.user_id != acct.id:
@@ -2791,7 +2751,7 @@ def admin_snapshot_compare(
     from .db import DeviceSnapshot
     from .device_ids import normalize_device_id
 
-    acct = _admin_account(db, username)
+    acct = ensure_paired_account(db, username)
     dev_id = normalize_device_id(device_id)
 
     # F91.18: admin bypass — admins compare snapshots on any device.
@@ -3016,7 +2976,7 @@ def admin_device_snapshots_export(
     from .db import DeviceConfig
     from .device_ids import normalize_device_id
 
-    acct = _admin_account(db, username)
+    acct = ensure_paired_account(db, username)
     dev_id = normalize_device_id(device_id)
     dev = db.get(DeviceConfig, dev_id)
     if dev is None or dev.user_id != acct.id:
@@ -3330,7 +3290,7 @@ def admin_backup_run_to_disk(
     except OSError as exc:
         return _redirect("/admin/ops", "error", f"Write failed: {exc}")
 
-    acct = _admin_account(db, username)
+    acct = ensure_paired_account(db, username)
     _audit.emit(
         db,
         request=request,
@@ -3441,7 +3401,7 @@ def admin_backups_prune_now(
 
     keep = policy.backup_retention_count or 0
     removed = _backup._prune_disk_backups(directory, keep)
-    acct = _admin_account(db, username)
+    acct = ensure_paired_account(db, username)
     _audit.emit(
         db,
         request=request,
@@ -3501,7 +3461,7 @@ def admin_backups_delete_one(
     except OSError as exc:
         return _redirect("/admin/ops/backups", "error", f"Delete failed: {exc}")
 
-    acct = _admin_account(db, username)
+    acct = ensure_paired_account(db, username)
     _audit.emit(
         db,
         request=request,
@@ -3594,7 +3554,7 @@ def admin_device_detail(
     from .db import DeviceConfig
     from .device_ids import normalize_device_id
 
-    acct = _admin_account(db, username)
+    acct = ensure_paired_account(db, username)
     dev_id = normalize_device_id(device_id)
     dev = db.get(DeviceConfig, dev_id)
     # F91.18: admins can inspect ANY device; non-admins stay scoped to
@@ -3692,7 +3652,7 @@ def admin_device_delete(
     from .db import DeviceConfig
     from .device_ids import normalize_device_id
 
-    acct = _admin_account(db, username)
+    acct = ensure_paired_account(db, username)
     dev_id = normalize_device_id(device_id)
     dev = db.get(DeviceConfig, dev_id)
     if dev is None or dev.user_id != acct.id:
@@ -3823,7 +3783,7 @@ def admin_kill_session(
         return _redirect("/admin/account", "error", "Session not found")
     if row.revoked_at is None:
         row.revoked_at = datetime.now(timezone.utc)
-    acct = _admin_account(db, username)
+    acct = ensure_paired_account(db, username)
     _audit.emit(
         db,
         request=request,
@@ -3866,7 +3826,7 @@ def admin_kill_other_sessions(
         .values(revoked_at=datetime.now(timezone.utc))
     )
     killed = db.execute(q).rowcount
-    acct = _admin_account(db, username)
+    acct = ensure_paired_account(db, username)
     _audit.emit(
         db,
         request=request,
@@ -3928,7 +3888,7 @@ def admin_kill_all_sessions(
     )
     token_versions_bumped = int(db.execute(bump_q).rowcount or 0)
 
-    acct = _admin_account(db, username)
+    acct = ensure_paired_account(db, username)
     try:
         _audit.emit(
             db,
@@ -3964,7 +3924,7 @@ def admin_account(
     from .db import GlobalPolicy, User
 
     user = db.scalar(_sel(User).where(User.username == username))
-    acct = _admin_account(db, username)
+    acct = ensure_paired_account(db, username)
     policy = db.get(GlobalPolicy, 1)
     ctx = base_context(
         request,
@@ -4001,7 +3961,7 @@ def admin_create_account_token(
 
     from . import pats as _pats
 
-    acct = _admin_account(db, username)
+    acct = ensure_paired_account(db, username)
     expires_at = None
     if ttl_days.strip():
         try:
@@ -4070,7 +4030,7 @@ def admin_revoke_account_token(
     from . import audit as _audit
     from . import pats as _pats
 
-    acct = _admin_account(db, username)
+    acct = ensure_paired_account(db, username)
     ok = _pats.revoke(db, account_id=acct.id, token_id=token_id)
     if not ok:
         return _redirect("/admin/account", "error", "Token not found")
@@ -4107,7 +4067,7 @@ def admin_change_own_password(
     if not _verify(current_password, user.password_hash):
         # Audit the failed attempt too — repeated failures from the same
         # account surface a compromised session cookie.
-        acct_fail = _admin_account(db, username)
+        acct_fail = ensure_paired_account(db, username)
         _audit.emit(
             db,
             request=request,
@@ -4125,7 +4085,7 @@ def admin_change_own_password(
             "/admin/account", "error", "New password must be at least 12 characters"
         )
     user.password_hash = _hash(new_password)
-    acct = _admin_account(db, username)
+    acct = ensure_paired_account(db, username)
     _audit.emit(
         db,
         request=request,
@@ -4146,7 +4106,7 @@ def admin_change_own_password(
 
 def _account_for_user(db: Session, username: str):
     """Return the Account row that backs this admin-UI username."""
-    return _admin_account(db, username)
+    return ensure_paired_account(db, username)
 
 
 def _session_list(db: Session, username: str, request: Request) -> list[dict]:
@@ -4194,7 +4154,7 @@ def _render_account(
     from .db import GlobalPolicy, User
 
     user = db.scalar(_sel(User).where(User.username == username))
-    acct = _admin_account(db, username)
+    acct = ensure_paired_account(db, username)
     policy = db.get(GlobalPolicy, 1)
     ctx = base_context(
         request,
@@ -4744,7 +4704,7 @@ def admin_webhook_retry(
     }
     _webhooks.fire(event, db=db)
 
-    acct = _admin_account(db, username)
+    acct = ensure_paired_account(db, username)
     try:
         _audit.emit(
             db,
