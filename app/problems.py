@@ -20,6 +20,7 @@ RFC 7807 fields are additive.
 
 from __future__ import annotations
 
+import html
 import http
 import os
 from typing import Any
@@ -123,7 +124,7 @@ def _html_error_response(
         body = (
             f"<!doctype html><title>{status_code}</title>"
             f"<h1>{status_code} {_phrase(status_code)}</h1>"
-            f"<p>{detail}</p>"
+            f"<p>{html.escape(detail)}</p>"
         )
         return Response(content=body, status_code=status_code, media_type="text/html")
 

@@ -25,6 +25,13 @@ router = APIRouter(tags=["catalog"])
 _CATALOG_CACHE_SECONDS = int(os.environ.get("NKS_WDC_CATALOG_CACHE_SECONDS", "60"))
 
 
+def _matches_etag(if_none_match: str, etag: str) -> bool:
+    """Weak comparison: a proxy that compresses the body turns ``"x"`` into
+    ``W/"x"``, and the header may carry several tags."""
+    tags = {tag.strip().removeprefix("W/") for tag in if_none_match.split(",")}
+    return etag in tags or "*" in tags
+
+
 @router.get("/api/v1/catalog")
 def api_get_catalog(request: Request, db: Session = Depends(get_session)) -> Response:
     """Public JSON catalog with ETag + Cache-Control.
@@ -70,7 +77,7 @@ def api_get_catalog(request: Request, db: Session = Depends(get_session)) -> Res
         "Vary": "Accept-Encoding",
         "CDN-Cache-Control": f"public, max-age={_CATALOG_CACHE_SECONDS * 10}",
     }
-    if request.headers.get("if-none-match") == etag:
+    if _matches_etag(request.headers.get("if-none-match", ""), etag):
         return Response(status_code=304, headers=headers)
     return Response(content=body, media_type="application/json", headers=headers)
 

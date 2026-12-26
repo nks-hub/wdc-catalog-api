@@ -40,11 +40,13 @@ from fastapi import Request, Response
 from itsdangerous import BadSignature, SignatureExpired, TimestampSigner
 
 from .auth import _secret_key
+from .cookies import cookie_secure
 
 log = logging.getLogger(__name__)
 
 STATE_COOKIE = "nks_wdc_sso_state"
 STATE_MAX_AGE = 10 * 60  # 10 minutes — long enough to log in at the IdP
+ID_TOKEN_ALGORITHMS = ("HS256", "RS256", "ES256")
 SCOPES = "openid email profile groups"  # Authentik wants space-separated
 
 
@@ -195,7 +197,7 @@ def build_authorize_url(
         max_age=STATE_MAX_AGE,
         httponly=True,
         samesite="lax",  # 'lax' needed — user is returning from IdP (cross-site)
-        secure=request.url.scheme == "https",
+        secure=cookie_secure(),
     )
     params = {
         "client_id": client_id(),
@@ -234,7 +236,7 @@ def exchange_code(
     if unpacked is None:
         raise SSOError("state cookie invalid or expired")
     stored_state, verifier, return_to = unpacked
-    if not secrets.compare_digest(stored_state, state_param):
+    if not secrets.compare_digest(stored_state.encode(), state_param.encode()):
         raise SSOError("state mismatch")
 
     # POST to token endpoint with Basic auth + PKCE verifier.
@@ -259,8 +261,10 @@ def exchange_code(
         raise SSOError(f"token endpoint unreachable: {exc}") from exc
     if resp.status_code != 200:
         raise SSOError(f"token endpoint {resp.status_code}: {resp.text[:200]}")
-    tok = resp.json()
-    id_token = tok.get("id_token")
+    try:
+        id_token = resp.json().get("id_token")
+    except (ValueError, AttributeError) as exc:
+        raise SSOError("token endpoint did not return a JSON object") from exc
     if not id_token:
         raise SSOError("id_token missing from token response")
 
@@ -275,7 +279,9 @@ def exchange_code(
         # First peek at the header to honor whatever alg Authentik uses
         # (future-proof if an admin flips to RS256).
         header = jwt.get_unverified_header(id_token)
-        alg = header.get("alg", "HS256")
+        alg = header.get("alg")
+        if alg not in ID_TOKEN_ALGORITHMS:
+            raise SSOError(f"id_token signed with unsupported algorithm {alg!r}")
         if alg.startswith("HS"):
             key = _client_secret()
         else:
@@ -311,13 +317,13 @@ def exchange_code(
     )
 
 
-def clear_state_cookie(response: Response, secure: bool) -> None:
+def clear_state_cookie(response: Response) -> None:
     """Wipe the state cookie after callback (single-use)."""
     response.delete_cookie(
         key=STATE_COOKIE,
         httponly=True,
         samesite="lax",
-        secure=secure,
+        secure=cookie_secure(),
     )
 
 

@@ -401,7 +401,7 @@ app.mount("/static", StaticFiles(directory=_APP_DIR / "static"), name="static")
 # injection.
 
 
-# sync/config endpoints live in ``app.api_sync`` � mounted below.
+# sync/config endpoints live in ``app.api_sync``, mounted above.
 
 
 # ─────────────────────────────────────────────────────────────────────────

@@ -170,3 +170,18 @@ def test_failure_of_the_own_builds_listing_is_recorded(nightly, monkeypatch):
 
     monkeypatch.setattr(catalog_autogen, "own_build_releases", broken)
     assert nightly(lambda limit: [_release()]).error == "own builds: rate limited"
+
+
+@pytest.mark.parametrize(
+    ("template", "status"),
+    [("{0}", 304), ("W/{0}", 304), ('"other", W/{0}', 304), ("*", 304), ('"x"', 200)],
+)
+def test_catalog_etag_survives_a_compressing_proxy(template, status):
+    from fastapi.testclient import TestClient
+
+    from app.main import app
+
+    client = TestClient(app)
+    etag = client.get("/api/v1/catalog").headers["etag"]
+    r = client.get("/api/v1/catalog", headers={"If-None-Match": template.format(etag)})
+    assert r.status_code == status

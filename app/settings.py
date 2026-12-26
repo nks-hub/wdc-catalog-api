@@ -55,7 +55,7 @@ class Settings(BaseSettings):
     # ── Tunables ────────────────────────────────────────────────────────
     jwt_expire_days: int = Field(30, alias="NKS_WDC_JWT_EXPIRE_DAYS")
     bcrypt_rounds: int = Field(12, alias="NKS_WDC_BCRYPT_ROUNDS")
-    session_max_age: int = Field(60 * 60 * 24 * 7, alias="NKS_WDC_SESSION_MAX_AGE")
+    session_max_age: int = Field(60 * 60 * 24, alias="NKS_WDC_SESSION_MAX_AGE")
     max_request_bytes: int = Field(1024 * 1024, alias="NKS_WDC_MAX_REQUEST_BYTES")
     catalog_cache_seconds: int = Field(60, alias="NKS_WDC_CATALOG_CACHE_SECONDS")
 

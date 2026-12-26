@@ -311,8 +311,9 @@ def create_snapshot(
     created_by_ip: Optional[str] = None,
     encrypt: bool = False,
     passphrase: Optional[str] = None,
+    advance_head: bool = True,
 ) -> DeviceSnapshot:
-    """Append a snapshot + advance HEAD.
+    """Append a snapshot and, unless told otherwise, advance HEAD to it.
 
     Identical-payload syncs reuse the existing HEAD (dedup) *unless* a
     label is provided — labeled snapshots always allocate a new row so
@@ -378,7 +379,8 @@ def create_snapshot(
     )
     db.add(snap)
     db.flush()
-    set_head(db, device_id, snap.id, updated_by=kind)
+    if advance_head:
+        set_head(db, device_id, snap.id, updated_by=kind)
     try:
         from .observability import SNAPSHOTS_CREATED
 

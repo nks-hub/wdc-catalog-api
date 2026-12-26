@@ -315,7 +315,7 @@ def auth_sso_callback(
         response = RedirectResponse(
             f"/login?error={reason}", status_code=status.HTTP_303_SEE_OTHER
         )
-        _sso.clear_state_cookie(response, secure=request.url.scheme == "https")
+        _sso.clear_state_cookie(response)
         return response
 
     if error or not code or not state:
@@ -362,7 +362,7 @@ def auth_sso_callback(
             f"wdc://auth-callback?token={urllib.parse.quote(jwt, safe='')}",
             status_code=status.HTTP_303_SEE_OTHER,
         )
-        _sso.clear_state_cookie(response, secure=request.url.scheme == "https")
+        _sso.clear_state_cookie(response)
         return response
 
     if not can_use_admin_ui(acct):
@@ -382,7 +382,7 @@ def auth_sso_callback(
         samesite="strict",
         secure=cookie_secure(),
     )
-    _sso.clear_state_cookie(response, secure=request.url.scheme == "https")
+    _sso.clear_state_cookie(response)
     return response
 
 

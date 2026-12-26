@@ -11,6 +11,7 @@ import ipaddress
 import re
 import time
 from typing import Annotated, Callable
+from urllib.parse import urlencode
 
 from fastapi import (
     APIRouter,
@@ -181,6 +182,11 @@ def _pop_flash(cookie: str | None) -> dict | None:
 
 def _clear_flash(response) -> None:
     response.delete_cookie("flash")
+
+
+def _query(**params) -> str:
+    """URL query of the parameters that are set."""
+    return urlencode({k: v for k, v in params.items() if v})
 
 
 def _optional_int(raw: str, low: int, high: int) -> int | None:
@@ -1486,20 +1492,14 @@ def admin_audit(
         for r in rows
     ]
 
-    qs_parts = []
-    if action:
-        qs_parts.append(f"action={action}")
-    if resource_type:
-        qs_parts.append(f"resource_type={resource_type}")
-    if resource_id:
-        qs_parts.append(f"resource_id={resource_id}")
-    if actor_id:
-        qs_parts.append(f"actor_id={actor_id}")
-    if q:
-        from urllib.parse import quote as _quote
-
-        qs_parts.append(f"q={_quote(q)}")
-    qs = ("&".join(qs_parts) + "&") if qs_parts else ""
+    qs = _query(
+        action=action,
+        resource_type=resource_type,
+        resource_id=resource_id,
+        actor_id=actor_id,
+        q=q,
+    )
+    qs = f"{qs}&" if qs else ""
 
     # Per-account saved-filter sidebar. Each row renders as a link that
     # reapplies the named filter in a single click.
@@ -1511,16 +1511,13 @@ def admin_audit(
     ).all()
 
     def _saved_qs(row: _SavedQ) -> str:
-        parts: list[str] = []
-        if row.action:
-            parts.append(f"action={row.action}")
-        if row.resource_type:
-            parts.append(f"resource_type={row.resource_type}")
-        if row.resource_id:
-            parts.append(f"resource_id={row.resource_id}")
-        if row.actor_id:
-            parts.append(f"actor_id={row.actor_id}")
-        return "?" + "&".join(parts) if parts else ""
+        qs = _query(
+            action=row.action,
+            resource_type=row.resource_type,
+            resource_id=row.resource_id,
+            actor_id=row.actor_id,
+        )
+        return f"?{qs}" if qs else ""
 
     # Flag the saved row whose params match the current request so the
     # sidebar highlights "you are on this filter right now".
@@ -1618,16 +1615,13 @@ def admin_audit_save(
 
     # Preserve the filter params on the redirect so the user lands back
     # on the same view they just saved.
-    qs_parts: list[str] = []
-    if action:
-        qs_parts.append(f"action={action}")
-    if resource_type:
-        qs_parts.append(f"resource_type={resource_type}")
-    if resource_id:
-        qs_parts.append(f"resource_id={resource_id}")
-    if actor_id_int:
-        qs_parts.append(f"actor_id={actor_id_int}")
-    url = "/admin/audit" + ("?" + "&".join(qs_parts) if qs_parts else "")
+    qs = _query(
+        action=action,
+        resource_type=resource_type,
+        resource_id=resource_id,
+        actor_id=actor_id_int,
+    )
+    url = f"/admin/audit?{qs}" if qs else "/admin/audit"
     return _redirect(url, "success", f"Saved as '{clean_name}'")
 
 
@@ -2510,14 +2504,7 @@ def admin_invites_history(
         }
         for r in rows
     ]
-    qs_parts = []
-    if email:
-        qs_parts.append(f"email={email}")
-    if since:
-        qs_parts.append(f"since={since}")
-    if until:
-        qs_parts.append(f"until={until}")
-    qs = "&".join(qs_parts)
+    qs = _query(email=email, since=since, until=until)
 
     ctx = base_context(
         request,
@@ -2588,14 +2575,7 @@ def admin_device_import_form(
     db: Session = Depends(get_session),
 ) -> HTMLResponse:
 
-    acct = ensure_paired_account(db, username)
-    dev_id = normalize_device_id(device_id)
-    # Ensure the device belongs to the admin's account — otherwise 404.
-    from .db import DeviceConfig
-
-    dev = db.get(DeviceConfig, dev_id)
-    if dev is None or dev.user_id != acct.id:
-        raise HTTPException(status.HTTP_404_NOT_FOUND, "Device not found")
+    dev_id = _device_or_404(db, device_id).device_id
     ctx = base_context(request, username, device_id=dev_id, flash=_pop_flash(flash))
     response = templates.TemplateResponse(request, "device_import.html", ctx)
     _clear_flash(response)
@@ -2654,12 +2634,13 @@ def admin_device_import(
             payload=config,
             kind="import",
             label=default_label,
+            advance_head=False,
         )
     except _snap.PayloadTooLarge as exc:
         return _redirect(f"/admin/devices/{dev_id}/import", "error", str(exc))
 
     if set_head:
-        _snap.set_head(db, dev_id, snap.id, updated_by="admin-ui-import")
+        restore_snapshot(db, dev, snap, updated_by="admin-ui-import")
 
     from . import audit as _audit
 
@@ -2875,12 +2856,8 @@ def admin_revoked_tokens(
         }
         for r in rows
     ]
-    qs_parts = []
-    if reason:
-        qs_parts.append(f"reason={reason}")
-    if account_id:
-        qs_parts.append(f"account_id={account_id}")
-    qs = ("&".join(qs_parts) + "&") if qs_parts else ""
+    qs = _query(reason=reason, account_id=account_id)
+    qs = f"{qs}&" if qs else ""
 
     ctx = base_context(
         request,
@@ -4464,12 +4441,8 @@ def admin_scheduler_runs(
         for r in rows
     ]
 
-    qs_parts = []
-    if job:
-        qs_parts.append(f"job={job}")
-    if status_filter:
-        qs_parts.append(f"status_filter={status_filter}")
-    qs = ("&".join(qs_parts) + "&") if qs_parts else ""
+    qs = _query(job=job, status_filter=status_filter)
+    qs = f"{qs}&" if qs else ""
 
     job_names = db.scalars(
         _sel(SchedulerRun.job).distinct().order_by(SchedulerRun.job.asc())
