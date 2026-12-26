@@ -84,4 +84,4 @@ def test_metrics_label_routes_not_paths(monkeypatch):
     text = client.get("/metrics").text
     assert 'route="/api/v1/catalog/{app_name}"' in text
     assert 'route="unmatched"' in text
-    assert "1234" not in text
+    assert "no-such" not in text

@@ -42,11 +42,17 @@ def _clean_global_state(_schema):
     """Settings and job history of one test module must not affect the next."""
     from sqlalchemy import delete
 
-    from app.db import GlobalPolicy, SchedulerRun, session_factory
+    from app.db import (
+        GlobalPolicy,
+        SchedulerRun,
+        SnapshotRetentionPolicy,
+        session_factory,
+    )
 
     with session_factory() as db:
         db.execute(delete(GlobalPolicy))
         db.execute(delete(SchedulerRun))
+        db.execute(delete(SnapshotRetentionPolicy))
         db.commit()
 
 
