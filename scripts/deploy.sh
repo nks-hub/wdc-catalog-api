@@ -40,10 +40,27 @@ git archive --format=tar.gz HEAD -o "${tarball}"
 echo "→ uploading to ${DEPLOY_USER}@${DEPLOY_HOST}:${DEPLOY_PATH}"
 scp_up "${tarball}" "/tmp/"
 
+stamp=$(date -u +%Y%m%d-%H%M%S)
+
 echo "→ extracting + fixing volume permissions + rebuilding"
 ssh_cmd bash -s <<REMOTE
 set -e
 cd "${DEPLOY_PATH}"
+
+# Everything needed to go back: the running image and a consistent DB copy.
+if docker inspect "${DEPLOY_CONTAINER}" >/dev/null 2>&1; then
+    docker tag "\$(docker inspect --format '{{.Image}}' "${DEPLOY_CONTAINER}")" \
+        "${DEPLOY_CONTAINER}:rollback-${stamp}"
+    docker exec "${DEPLOY_CONTAINER}" python -c "
+import sqlite3
+src = sqlite3.connect('/state/catalog.db')
+src.backup(sqlite3.connect('/state/catalog-before-${stamp}.db'))
+"
+    echo "→ backup: ${DEPLOY_CONTAINER}:rollback-${stamp}, /state/catalog-before-${stamp}.db"
+fi
+
+# Files deleted from the repo must not survive in the image.
+find app -type f -delete
 tar xzf "/tmp/$(basename ${tarball})" --exclude='docker-compose.yml' --exclude='.env'
 
 # Fix /state ownership so Alembic can write on first boot after upgrade.
@@ -56,14 +73,21 @@ fi
 docker compose build
 docker compose up -d
 
-# Wait for readiness (up to 30s) before declaring success.
-for i in \$(seq 1 30); do
+# Wait for readiness (up to 60s) before declaring success.
+ready=
+for i in \$(seq 1 60); do
     if curl -fsS http://127.0.0.1:18765/readyz >/dev/null 2>&1; then
         echo "→ /readyz OK after \${i}s"
+        ready=1
         break
     fi
     sleep 1
 done
+if [ -z "\${ready}" ]; then
+    echo "✗ /readyz did not answer, last log lines:" >&2
+    docker logs --tail 50 "${DEPLOY_CONTAINER}" >&2
+    exit 1
+fi
 docker ps --filter name=${DEPLOY_CONTAINER} --format 'table {{.Names}}\t{{.Image}}\t{{.Status}}'
 REMOTE
 
